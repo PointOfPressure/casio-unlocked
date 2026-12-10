@@ -70,6 +70,14 @@ patch cu/os-2.00-cu-875.bin os-0212/friends-0202/os-2.00-stock-875.bin os-2.00-s
 # The storage unlock (15 MB, 142 blocks with 119 of them files): the same jailbreak image, patched.
 python3 -I tools/make-storage-patch.py "$R/cu/os-2.20-cu-876.bin" "$R/cu/os-2.20-cu-876-storage.bin" 142 119
 patch cu/os-2.20-cu-876.bin cu/os-2.20-cu-876-storage.bin os-2.20-cu-876-storage.bin
+# Model 875 already on CASIO's 02.20 (payload.rs DERIVED): the 876 kit's 02.20 images with the model ID at
+# 0xB5FE80 set to 875. That spot is outside CASIO's checksum, and the calc's own ID goes over it before a write.
+printf 'CUP1\x00\xb5\xfe\x80\x00\x00\x00\x06875\x00\x00U' > payload/os-2.20-cu-875.bin.patch.raw
+zstd -q -19 -f payload/os-2.20-cu-875.bin.patch.raw -o payload/os-2.20-cu-875.bin.patch.zst
+for f in cu/os-2.20-cu-876.bin:os-2.20-cu-875.bin os-0212/os-2.20-stock-876.bin:os-2.20-stock-875.bin; do
+    { head -c $((0xB5FE80)) "$R/${f%%:*}"; printf '875\x00\x00U'; tail -c +$((0xB5FE87)) "$R/${f%%:*}"; } \
+        | sha256sum | sed "s|  .*|  ${f#*:}|" > "payload/${f#*:}.sum"
+done
 (cd payload && { sha256sum *.raw | sed 's/\.raw$//'; cat *.sum; } > SHA256SUMS \
     && { for f in *.raw; do echo "$(stat -c %s "$f")  ${f%.raw}"; done; cat *.size; } > SIZES && rm -f *.raw *.sum *.size)
 cgos_info

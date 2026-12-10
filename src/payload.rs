@@ -32,6 +32,7 @@ const FILES: &[(&str, &[u8])] = &[
     zst!("os-2.20-stock-876.bin.patch"),
     zst!("os-2.00-stock-875.bin.patch"),
     zst!("os-2.20-cu-876-storage.bin.patch"),
+    zst!("os-2.20-cu-875.bin.patch"),
 ];
 
 /// Files cut out of a built-in file: (name, container, offset). Length comes from SIZES. Both OS images
@@ -44,12 +45,16 @@ const SLICES: &[(&str, &str, usize)] = &[
 /// Files built at run time from a built-in file and a patch (tools/mkpatch.py). The result is checked
 /// against payload/SHA256SUMS like every other file, so a wrong base or patch can't get through.
 /// The stock images are CASIO's OS (tools/prove-stock.sh): the jailbreak image with our hook undone.
+/// The 02.20 images for model 875 are the 876 ones with the model ID at 0xB5FE80 set to 875: CASIO's
+/// checksum doesn't cover it and the calc's own ID is copied over it before any write (check_before_write).
 const DERIVED: &[(&str, &str, &str)] = &[
     ("os-2.20-stock-876.bin", "os-2.20-cu-876.bin", "os-2.20-stock-876.bin.patch"),
     ("os-2.00-stock-875.bin", "os-2.00-cu-875.bin", "os-2.00-stock-875.bin.patch"),
     // The storage unlock: the jailbreak image with tools/make-storage-patch.py run on it (142 blocks, 119
     // of them files). tools/prove-storage.py compares it with the image tested on a calculator.
     ("os-2.20-cu-876-storage.bin", "os-2.20-cu-876.bin", "os-2.20-cu-876-storage.bin.patch"),
+    ("os-2.20-cu-875.bin", "os-2.20-cu-876.bin", "os-2.20-cu-875.bin.patch"),
+    ("os-2.20-stock-875.bin", "os-2.20-cu-875.bin", "os-2.20-stock-876.bin.patch"),
 ];
 
 const SUMS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/payload/SHA256SUMS"));
@@ -172,26 +177,56 @@ pub enum Kit {
     M876,
     /// Old display on 02.00.0202 / 02.00.2202. Patched stock 02.00 + the same clean menu.
     M875,
+    /// Old display already on 02.20.2202 (CASIO's own update). CASIO's 02.20 as its updater ships it (the 876
+    /// kit's image with the model ID set back to 875) + the same hook and menu: it stays on 02.20, never goes
+    /// back to 02.00. Run on one real 875: jailbreak, menu, CG100+, DOOM (0.5.12 payload, 8 Dec 2026); Restore,
+    /// then jailbreak again, menu and exam-mode lock (0.5.14 payload, 10 Dec 2026).
+    M875Os220,
 }
 
 impl Kit {
+    pub const ALL: [Kit; 3] = [Kit::M876, Kit::M875, Kit::M875Os220];
+
     pub fn image(self) -> &'static str {
         match self {
             Kit::M876 => "os-2.20-cu-876.bin",
             Kit::M875 => "os-2.00-cu-875.bin",
+            Kit::M875Os220 => "os-2.20-cu-875.bin",
         }
     }
     /// CASIO's unmodified OS for this model, if one is proven byte for byte (tools/prove-stock.sh).
     /// None means Restore refuses this model. Never point this at an image that isn't proven.
+    /// M875Os220: the 876's proven stock 02.20 with the model ID set to 875. That is CASIO's own 02.20 image
+    /// as its updater carries it (one image for every model, stamped 875): same size and CRC-32 as resource
+    /// 3070 of "fx-CG100 GRAPH MATH+ fx-1AU GRAPH OS Ver.2.20 Update" (checked 8 Dec 2026, not byte by byte).
     pub fn stock_image(self) -> Option<&'static str> {
         match self {
             Kit::M876 => Some("os-2.20-stock-876.bin"),
             Kit::M875 => Some("os-2.00-stock-875.bin"),
+            Kit::M875Os220 => Some("os-2.20-stock-875.bin"),
+        }
+    }
+    /// Which kit an image name (Event::Image) belongs to.
+    pub fn from_image(name: &str) -> Option<Kit> {
+        Kit::ALL
+            .into_iter()
+            .find(|k| k.image() == name || k.stock_image() == Some(name) || k.storage_image() == Some(name))
+    }
+    /// For the helper's "done" line: model() alone can't tell the two 875 kits apart.
+    pub fn tag(self) -> &'static str {
+        match self {
+            Kit::M876 => "876",
+            Kit::M875 => "875",
+            Kit::M875Os220 => "875-02.20",
         }
     }
     /// The jailbreak OS with 15 MB of storage. Only the 876's 02.20 has the patch.
     pub fn storage_image(self) -> Option<&'static str> {
         (self == Kit::M876).then_some("os-2.20-cu-876-storage.bin")
+    }
+    /// Anything unknown is 876, as before there were two 875 kits.
+    pub fn from_tag(s: &str) -> Kit {
+        Kit::ALL.into_iter().find(|k| k.tag() == s).unwrap_or(Kit::M876)
     }
     pub fn image_for(self, a: Action) -> Result<&'static str, String> {
         match a {
@@ -204,22 +239,22 @@ impl Kit {
     pub fn model(self) -> &'static str {
         match self {
             Kit::M876 => "876",
-            Kit::M875 => "875",
+            Kit::M875 | Kit::M875Os220 => "875",
         }
     }
     pub fn menu_bin(self) -> &'static str {
         match self {
             Kit::M876 => "menu-876.bin",
-            Kit::M875 => "menu-875.bin",
+            Kit::M875 | Kit::M875Os220 => "menu-875.bin",
         }
     }
     pub fn os_label(self) -> &'static str {
         match self {
-            Kit::M876 => "02.20",
+            Kit::M876 | Kit::M875Os220 => "02.20",
             Kit::M875 => "02.00",
         }
     }
-    /// Both kits carry the clean menu. Apps stay off on 875 until they've run on one.
+    /// Every kit carries the clean menu. Apps stay off on 875 until they've run on one.
     pub fn apps_supported(self) -> bool {
         self == Kit::M876
     }
@@ -239,8 +274,13 @@ pub fn pick(model: &[u8], ver: Option<&str>) -> Result<Kit, String> {
         b"876" => Ok(Kit::M876),
         b"875" => match ver {
             Some(v) if v.starts_with("02.00.0202") || v.starts_with("02.00.2202") => Ok(Kit::M875),
+            // An 875 that CASIO's update took to 02.20 stays on 02.20 (02.00 would be a downgrade). Only the
+            // version seen on a real 875; the OS image says 02.20.0000, the rest is the calc's own.
+            Some(v) if v.starts_with("02.20.2202") => Ok(Kit::M875Os220),
             // 02.10 on 875: a 02.10 image has never run on an 875 (CG100-KNOWLEDGE 23), so no.
-            Some(v) => Err(ask(format!("Model 875 on {v} isn't supported yet. Only 02.00.0202 and 02.00.2202 are."))),
+            Some(v) => Err(ask(format!(
+                "Model 875 on {v} isn't supported yet. Only 02.00.0202, 02.00.2202 and 02.20.2202 are."
+            ))),
             None => Err(ask("Model 875 didn't report its OS version, so it can't be checked.".into())),
         },
         b"877" => Err(ask("Model 877 isn't supported yet.".into())),

@@ -127,7 +127,7 @@ impl Msg {
             Msg::Ev(Event::WriteStarted) => "write".into(),
             Msg::Ev(Event::Progress(n, t)) => format!("progress {n} {t}"),
             Msg::Ev(Event::Verified) => "verified".into(),
-            Msg::Done(a, k) => format!("done {} {}", k.model(), a.tag()),
+            Msg::Done(a, k) => format!("done {} {}", k.tag(), a.tag()),
             Msg::Failed(w, s) => format!("failed {} {}", w.tag(), clean(s)),
         }
     }
@@ -148,7 +148,7 @@ impl Msg {
             "verified" => Msg::Ev(Event::Verified),
             "done" => {
                 let (k, a) = rest.split_once(' ')?;
-                Msg::Done(Action::from_tag(a)?, if k == "875" { Kit::M875 } else { Kit::M876 })
+                Msg::Done(Action::from_tag(a)?, Kit::from_tag(k))
             }
             "failed" => {
                 let (w, s) = rest.split_once(' ').unwrap_or((rest, ""));
