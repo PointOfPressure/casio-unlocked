@@ -1,0 +1,52 @@
+[package]
+name = "casio-unlocked"
+version = "0.5.16"
+edition = "2024"
+description = "fx-CG100 jailbreak installer"
+license = "LGPL-3.0-or-later"
+repository = "https://github.com/PointOfPressure/casio-unlocked"
+publish = false
+
+[[bin]]
+name = "casio-unlocked"
+path = "src/main.rs"
+
+[dependencies]
+# Default features pull in gpui's own Windows manifest; we ship ours (admin) instead.
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "wayland", "x11"] }
+ruzstd = "0.9"
+sha2 = "0.10"
+anyhow = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_Storage_IscsiDisc",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+embed-resource = "3"
+
+[profile.release]
+opt-level = 3
+# Fat LTO + one unit: the exe drops from 18.4 to 12.7 MB, so each download fits Discord's 10 MB cap.
+lto = "fat"
+codegen-units = 1
+strip = true
+
+[patch.crates-io]
+# xattr 0.2.3 (via gpui -> zed-async-tar) uses libc::ENOATTR, gone from libc 0.2.190. Linux value is ENODATA.
+xattr = { path = "vendor/xattr" }
+# gpui 0.2.2 with Windows shaders compiled at run time (D3DCompile) instead of by fxc.exe at build time,
+# so the Windows exe can be cross-built from Linux. Patch: vendor/gpui/src/platform/windows/directx_renderer.rs.
+gpui = { path = "vendor/gpui" }

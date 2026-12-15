@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Casio Unlocked
+Comment=Jailbreak an fx-CG100, or restore its stock OS
+Exec=casio-unlocked
+Icon=casio-unlocked
+Terminal=false
+Categories=Utility;
+StartupWMClass=casio-unlocked
