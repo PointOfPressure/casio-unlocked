@@ -308,6 +308,10 @@ pub fn helper_main(action: Option<&str>) -> i32 {
     if action == Some("update") {
         return helper_update();
     }
+    #[cfg(target_os = "linux")]
+    if let Some(a) = action.and_then(|a| a.strip_prefix("storage-")) {
+        return crate::storage::root_storage(a);
+    }
     let out = std::io::stdout();
     let mut send = |m: Msg| {
         let mut o = out.lock();

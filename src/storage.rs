@@ -106,6 +106,19 @@ mod imp {
     }
 
     pub fn find() -> Option<Drive> {
+        let d = find_drive();
+        if d.is_none() {
+            *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = None; // unplugged: the helper may ask again next time
+        }
+        d
+    }
+
+    fn find_drive() -> Option<Drive> {
+        // test builds only (--features fake-drive): a loop device with a FAT image stands in for the calc
+        #[cfg(feature = "fake-drive")]
+        if let Ok(dev) = std::env::var("CU_FAKE_DRIVE") {
+            return Some(Drive { disk: dev.clone(), dev, size: 4766208 });
+        }
         let mut blocks: Vec<_> = fs::read_dir("/sys/block").ok()?.flatten().map(|e| e.path()).collect();
         blocks.sort();
         for b in blocks {
@@ -163,6 +176,35 @@ mod imp {
         })
     }
 
+    /// Where the root helper mounts the drive when UDisks won't (Sargal, CachyOS 16 Dec: "is not a mountable
+    /// filesystem": UDisks/blkid didn't take the calc's FAT, the kernel's vfat does).
+    const OWN: &str = "/run/casio-unlocked";
+    /// The drive the helper already failed on (password cancelled, mount refused): not asked again until unplugged,
+    /// so the 6-second drive retry doesn't pop up a password prompt over and over.
+    static ASKED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+    fn ours(p: &Path) -> bool {
+        p.starts_with(OWN)
+    }
+
+    fn ids() -> String {
+        format!("{}:{}", unsafe { libc::getuid() }, unsafe { libc::getgid() })
+    }
+
+    /// `pkexec self --helper storage-ACTION`: one password prompt; the helper only ever touches the drive find() gives it.
+    fn helper(action: &str) -> anyhow::Result<()> {
+        let exe = std::env::current_exe()?;
+        crate::log::line(&format!("storage: {action} through the helper (pkexec)"));
+        let o = Command::new("pkexec").arg(&exe).args(["--helper", &format!("storage-{action}")]).output()?;
+        for l in String::from_utf8_lossy(&o.stdout).lines() {
+            crate::log::line(l.strip_prefix("note ").unwrap_or(l));
+        }
+        let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+        crate::log::line(&format!("storage helper exited: {:?} {err}", o.status.code()));
+        anyhow::ensure!(o.status.success(), "{}", if err.is_empty() { "the password prompt was closed".into() } else { err });
+        Ok(())
+    }
+
     pub fn mount(d: &Drive) -> anyhow::Result<PathBuf> {
         if let Some(p) = mount_point(d) {
             return Ok(p);
@@ -171,7 +213,128 @@ mod imp {
         if let Some(p) = mount_point(d) {
             return Ok(p);
         }
-        anyhow::bail!("Couldn't open the calculator's storage: {}", String::from_utf8_lossy(&o.stderr).trim())
+        let why = String::from_utf8_lossy(&o.stderr).trim().to_string();
+        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        if asked.as_deref() == Some(d.dev.as_str()) {
+            anyhow::bail!("Couldn't open the calculator's storage: {why}. Unplug the cable and plug it back in to try again.");
+        }
+        crate::log::line(&format!("storage: udisksctl mount failed ({why})"));
+        match helper(&format!("mount:{}", ids())) {
+            Ok(()) => match mount_point(d) {
+                Some(p) => {
+                    crate::log::line(&format!("storage: mounted by the helper at {}", p.display()));
+                    Ok(p)
+                }
+                None => {
+                    *asked = Some(d.dev.clone());
+                    anyhow::bail!("Couldn't open the calculator's storage: the helper's mount didn't show up. Unplug the cable and plug it back in to try again.")
+                }
+            },
+            Err(e) => {
+                *asked = Some(d.dev.clone());
+                anyhow::bail!("Couldn't open the calculator's storage: {why}; mounting it directly failed too: {e}. Unplug the cable and plug it back in to try again.")
+            }
+        }
+    }
+
+    /// `casio-unlocked drivetest`: find, mount (UDisks or the helper), list, re-read, eject. Writes nothing.
+    pub fn drivetest() -> i32 {
+        crate::log::start("drivetest");
+        let Some(d) = find() else {
+            println!("No calculator drive found. Plug the calculator in and choose USB Flash on it.");
+            return 1;
+        };
+        println!("drive: {} ({} bytes)", d.dev, d.size);
+        crate::log::line(&format!("drivetest: drive {d:?}"));
+        let step = |what: &str, r: anyhow::Result<PathBuf>| -> Option<PathBuf> {
+            match r {
+                Ok(p) => {
+                    let n = fs::read_dir(&p).map(|r| r.count()).unwrap_or(0);
+                    let msg = format!("{what}: {} ({n} files, {} bytes free)", p.display(), free(&p));
+                    println!("{msg}");
+                    crate::log::line(&format!("drivetest: {msg}"));
+                    Some(p)
+                }
+                Err(e) => {
+                    println!("{what} failed: {e}");
+                    crate::log::line(&format!("drivetest: {what} failed: {e}"));
+                    None
+                }
+            }
+        };
+        if step("mounted", mount(&d)).is_none() || step("read again", reread(&d)).is_none() {
+            return 1;
+        }
+        match eject(&d) {
+            Ok(()) => println!("ejected: safe to unplug"),
+            Err(e) => {
+                println!("eject failed: {e}");
+                return 1;
+            }
+        }
+        crate::log::line("drivetest: passed");
+        println!("passed (details in casio-unlocked.log)");
+        0
+    }
+
+    /// Unmounts with whatever mounted it: UDisks, or the helper (its mounts are under /run/casio-unlocked).
+    fn unmount(d: &Drive) -> anyhow::Result<bool> {
+        match mount_point(d) {
+            None => Ok(false),
+            Some(p) if ours(&p) => helper("umount").map(|_| true),
+            Some(_) => {
+                let o = Command::new("udisksctl").args(["unmount", "-b", &d.dev]).output()?;
+                if !o.status.success() {
+                    anyhow::bail!("{}", String::from_utf8_lossy(&o.stderr).trim());
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// Root side (`--helper storage-mount:UID:GID | storage-remount:UID:GID | storage-umount`). Acts only on the
+    /// CASIO drive find() sees (vendor 07cf, 3-16 MB), mounts only under /run/casio-unlocked, unmounts only its own.
+    pub fn root_storage(arg: &str) -> i32 {
+        let r = (|| -> anyhow::Result<()> {
+            let d = find_drive().ok_or_else(|| anyhow::anyhow!("no calculator drive found"))?;
+            let name = Path::new(&d.dev).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let dir = Path::new(OWN).join(&name);
+            let (act, rest) = arg.split_once(':').unwrap_or((arg, ""));
+            let run = |c: &mut Command| -> anyhow::Result<()> {
+                let o = c.output()?;
+                anyhow::ensure!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr).trim());
+                Ok(())
+            };
+            if act == "umount" || act == "remount" {
+                if let Some(p) = mount_point(&d) {
+                    anyhow::ensure!(ours(&p), "{} is mounted at {}, not by Casio Unlocked", d.dev, p.display());
+                    unsafe { libc::sync() };
+                    run(Command::new("umount").arg(&p))?;
+                    let _ = fs::remove_dir(&p);
+                    crate::log::line(&format!("unmounted {}", p.display()));
+                }
+            }
+            if act == "mount" || act == "remount" {
+                if mount_point(&d).is_some() {
+                    return Ok(());
+                }
+                let (u, g) = rest.split_once(':').ok_or_else(|| anyhow::anyhow!("no uid:gid"))?;
+                let (u, g) = (u.parse::<u32>()?, g.parse::<u32>()?);
+                fs::create_dir_all(&dir)?;
+                let opts = format!("uid={u},gid={g},utf8,shortname=mixed,flush,nosuid,nodev,noexec");
+                run(Command::new("mount").args(["-t", "vfat", "-o", &opts, &d.dev]).arg(&dir))?;
+                crate::log::line(&format!("mounted {} at {} (vfat, {opts})", d.dev, dir.display()));
+            }
+            anyhow::ensure!(matches!(act, "mount" | "remount" | "umount"), "unknown storage action {act}");
+            Ok(())
+        })();
+        match r {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        }
     }
 
     pub fn free(root: &Path) -> u64 {
@@ -195,15 +358,16 @@ mod imp {
 
     pub fn eject(d: &Drive) -> anyhow::Result<()> {
         unsafe { libc::sync() };
-        if mount_point(d).is_some() {
-            let o = Command::new("udisksctl").args(["unmount", "-b", &d.dev]).output()?;
-            if !o.status.success() {
-                anyhow::bail!("{}", String::from_utf8_lossy(&o.stderr).trim());
-            }
-        }
+        let own = unmount(d)?;
         let o = Command::new("udisksctl").args(["power-off", "-b", &d.disk]).output()?;
         if !o.status.success() {
-            anyhow::bail!("{}", String::from_utf8_lossy(&o.stderr).trim());
+            let e = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            if own {
+                // UDisks wouldn't take this drive at all; it is unmounted and synced, so unplugging is safe
+                crate::log::line(&format!("storage: power-off refused after the helper's unmount ({e}); safe to unplug"));
+                return Ok(());
+            }
+            anyhow::bail!("{e}");
         }
         Ok(())
     }
@@ -215,12 +379,12 @@ mod imp {
     /// Unmounts and mounts again, so what's read next comes from the calculator, not the page cache.
     pub fn reread(d: &Drive) -> anyhow::Result<PathBuf> {
         unsafe { libc::sync() };
-        if mount_point(d).is_some() {
-            let o = Command::new("udisksctl").args(["unmount", "-b", &d.dev]).output()?;
-            if !o.status.success() {
-                anyhow::bail!("{}", String::from_utf8_lossy(&o.stderr).trim());
-            }
+        if mount_point(d).is_some_and(|p| ours(&p)) {
+            // one password prompt for unmount + mount
+            helper(&format!("remount:{}", ids()))?;
+            return mount_point(d).ok_or_else(|| anyhow::anyhow!("Couldn't open the calculator's storage again after the remount"));
         }
+        unmount(d)?;
         mount(d)
     }
 }
@@ -237,4 +401,4 @@ pub fn reread(d: &Drive) -> anyhow::Result<std::path::PathBuf> {
     mount(d)
 }
 #[cfg(target_os = "linux")]
-pub use imp::reread;
+pub use imp::{drivetest, reread, root_storage};

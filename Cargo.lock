@@ -741,7 +741,7 @@ dependencies = [
 
 [[package]]
 name = "casio-unlocked"
-version = "0.5.16"
+version = "0.5.17"
 dependencies = [
  "anyhow",
  "embed-resource",

@@ -1,6 +1,6 @@
 [package]
 name = "casio-unlocked"
-version = "0.5.16"
+version = "0.5.17"
 edition = "2024"
 description = "fx-CG100 jailbreak installer"
 license = "LGPL-3.0-or-later"
@@ -50,3 +50,7 @@ xattr = { path = "vendor/xattr" }
 # gpui 0.2.2 with Windows shaders compiled at run time (D3DCompile) instead of by fxc.exe at build time,
 # so the Windows exe can be cross-built from Linux. Patch: vendor/gpui/src/platform/windows/directx_renderer.rs.
 gpui = { path = "vendor/gpui" }
+
+[features]
+# test only: CU_FAKE_DRIVE=/dev/loopN makes a loop device stand in for the calculator drive
+fake-drive = []

@@ -27,6 +27,7 @@ casio-unlocked selftest [--capture FILE] [--dump DIR]
 casio-unlocked version    prints its version (the self-update runs it on a new build)
 casio-unlocked latest FILE
                           reads a latest.json as the self-update does: this platform's entry
+casio-unlocked drivetest  Linux: finds, mounts, re-reads and ejects the calculator's drive (USB Flash), writes nothing
 casio-unlocked info       live, read-only: handshake and OS version, then ends the session
 casio-unlocked dryrun [restore|storage]
                           live, no write: uploads the flasher, reads model ID and
@@ -78,6 +79,8 @@ fn main() {
             }
         },
         Some("selftest") => selftest::run(opt("--capture"), opt("--dump")),
+        #[cfg(target_os = "linux")]
+        Some("drivetest") => storage::drivetest(),
         Some("--helper") => {
             log::helper();
             device::helper_main(args.get(1).map(|s| s.as_str()))
