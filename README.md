@@ -29,6 +29,26 @@ the app waits and tries again by itself, up to 3 more times. It never retries on
 **Supported:** model 876 on any OS version, and model 875 on 02.00.0202 or 02.00.2202. Other models and versions
 are refused before anything is written. Apps are off on model 875 until they've been tested on one.
 
+## Questions
+
+**Is Casio Unlocked the same as MPM?**
+No. Casio Unlocked has its own OS hook and its own add-in loader. It does not install, run or automate MPM. MPM (the Math+ Mod) is a separate project by Lephenixnoir with its own Windows installer. The loader file on the calculator is called mpm.bin only so that existing installs keep working.
+
+**What is MPM 3?**
+There is no MPM 3. As of December 2026 the MPM installer is version 1.0 (beta) and its menu is version 1.1. Casio Unlocked is not a version of MPM.
+
+**Does it work on a model 876 (the newer display)?**
+Yes. On a model 876 it writes CASIO's OS 02.20 with the add-in hook, whatever version the calculator had (02.00.0212, 02.10 or 02.20). MPM's own installer supports only model 875 on 02.00.0202 or 02.00.2202.
+
+**How do I know which model I have?**
+The app reads the model and the OS version before it writes anything, and stops if they aren't supported.
+
+**Can I use mpm.bin from another site?**
+No. Copying an mpm.bin from MPM's or KhiCAS's download page replaces the Casio Unlocked loader, and the add-ins it installed may stop starting. CG100+ on 15 MB storage already includes giac, the maths engine behind KhiCAS.
+
+**Can I use it in an exam?**
+No. Before an exam, use Restore stock OS to put CASIO's own OS back.
+
 **Downloads** (ready to run, with everything inside): https://casio-unlocked.pages.dev/
 
 - Windows: https://casio-unlocked.pages.dev/dl/casio-unlocked-windows.zip
