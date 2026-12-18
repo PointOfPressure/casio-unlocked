@@ -194,10 +194,10 @@ pub fn decide(found: Found, known: Known, want: Layout) -> R<bool> {
         Found::NoOs(d) => match (d, want) {
             (Data::Stock, Layout::Stock) | (Data::Big, Layout::Big) => Ok(false),
             (Data::Big, _) => Err(Fail::Refused(
-                "An earlier write was cut off, and the calculator's files are still in the 15 MB storage. Nothing was written. Tick Storage unlock (EXPERIMENTAL) and press Jailbreak: that brings the calculator and its files back.".into(),
+                "An earlier write was cut off, and the calculator's files are still in the 15 MB storage. Nothing was written. Untick Legacy storage and press Jailbreak: that brings the calculator and its files back.".into(),
             )),
             _ => Err(Fail::Refused(
-                "An earlier write was cut off, and the calculator's files are still in the normal storage. Nothing was written. Untick Storage unlock and press Jailbreak: that brings the calculator and its files back.".into(),
+                "An earlier write was cut off, and the calculator's files are still in the 4.7 MB storage. Nothing was written. Tick Legacy storage and press Jailbreak: that brings the calculator and its files back.".into(),
             )),
         },
         Found::Unknown => match known.seen {

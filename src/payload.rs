@@ -15,6 +15,7 @@ const FILES: &[(&str, &[u8])] = &[
     zst!("menu-876.bin"),
     zst!("menu-875.bin"),
     zst!("CGOS.g3a"),
+    zst!("CGOS-giac.g3a"),
     zst!("CGDoom.g3a"),
     zst!("DOOM1.WAD"),
     zst!("BadApple.g3a"),
@@ -261,20 +262,14 @@ pub struct App {
     pub beta: bool,
 }
 
-impl App {
-    pub fn bytes(&self) -> u64 {
-        self.files.iter().map(|f| size(f)).sum()
-    }
-}
-
 /// CG100+ first: it is the main app and the only one ticked by default.
 pub const APPS: &[App] = &[
     App {
         key: "cg100plus",
         label: "CG100+",
         desc: "Calculate, Equation, Graph and more, with exact answers.",
-        credit: "CG100+: Casio Unlocked.",
-        page: "",
+        credit: "Casio Unlocked. With 15 MB storage: giac by Bernard Parisse, GPL-3.0.",
+        page: "https://github.com/PointOfPressure/cg100-plus",
         files: &["CGOS.g3a"],
         beta: false,
     },
@@ -387,6 +382,30 @@ const OLD_MENUS: &[&str] = &[
     "35504b8f2f21483ff6e8cb710f901312930fdbf87b32f2039002731587e24ff4", // the first 875 kit's menu
     "0e2c7cd6799268d77c362efe907b755739fb324d6f8d88ccd8bd9f78f62e5b00", // the early 02.20 menu
 ];
+
+/// SHA-256 of the loaders earlier releases of this app installed (0.5.11-0.5.12, 0.5.13-0.5.17) and Criftal's
+/// flash3 test loader. Add apps replaces these with this build's (it has flash mode, which the CG100+ with giac
+/// needs, and the power-on start). Any other mpm.bin is left alone.
+const OUR_OLD_LOADERS: &[&str] = &[
+    "dc13e34999eacf2bb8788b1c164c3357661acf596816260be86085db4a9202ef", // 0.5.11, 0.5.12
+    "b671a5c13c34298d80459aac68fc920579cca2016138a160a8550fc8eed72612", // 0.5.13 to 0.5.17
+    "5905bab3b6c497e789fc92450b20009af784fb83d749476c5620d49468bb9f83", // 1.0.0 dev (v1hooks loader, 17 Dec)
+    "de56ad22cf31702c11e5d971d3391e1e2ad309fd5f0319988624fe3ecbff9aab", // flash3 test (Criftal, 16 Dec)
+];
+
+/// Is this one of our own older loaders (which Add apps brings up to date)?
+pub fn old_loader(file: &[u8]) -> bool {
+    old_loader_in(file, OUR_OLD_LOADERS)
+}
+
+pub fn old_loader_in(file: &[u8], list: &[&str]) -> bool {
+    list.contains(&sha256_hex(file).as_str())
+}
+
+/// For the selftest: the list itself.
+pub fn old_loaders() -> &'static [&'static str] {
+    OUR_OLD_LOADERS
+}
 
 /// What the add-in menu on a drive is, from its mpm.bin.
 #[derive(Clone, Copy, Debug, PartialEq)]

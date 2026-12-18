@@ -11,10 +11,15 @@ x64 and Linux x86_64), with a [GPUI](https://www.gpui.rs) window. It does this:
 - **Jailbreak**: writes CASIO's OS with the add-in menu hook over CASIO's own OS Update protocol, then copies the
   add-in menu and the apps you tick in USB Flash mode. Open the
   menu on the calculator with HOME, then TOOLS.
-- **Storage unlock** (experimental, barely tested): a tick under Jailbreak, off by default. Makes the storage 15 MB instead of
-  4.7 MB, on model 876 with 02.20 only. Files are copied to the computer first and put back after.
+- **15 MB storage**: on a model 876 with 02.20, Jailbreak also makes the storage 15 MB instead of 4.7 MB (the files
+  on it are copied to the computer first and put back after), and CG100+ comes with giac. Other models and versions
+  get the normal jailbreak. Tick **Legacy storage (4.7 MB)** to keep the storage as it was.
 - **Restore stock OS**: writes CASIO's unmodified OS back. Files on the calculator stay.
 - **Add apps**: copies games and apps to a calculator that's already jailbroken, without writing the OS.
+- **My files**: in the Apps step (and in Add apps), drop notes (.txt, .md), formula sheets (.md), tables (.csv),
+  pictures (.png, .jpg) and PDFs on the window. The app converts them on the computer into the form CG100+'s
+  Database > My files reads (`src/cudb.rs`; the format is `docs/cudb.md` in CG100+), shows the space they take,
+  checks it fits with the apps, and copies them. Nothing is uploaded.
 - **Update CG100+**: replaces CG100+ with the version inside the app (in USB Flash mode, or on Linux over
   CG100+'s own USB link while it runs).
 
@@ -71,9 +76,11 @@ target/release/casio-unlocked selftest                  # offline: mock calculat
 tools/make-dist.sh                                      # both builds, both selftests (wine), dist/
 ```
 
-`vendor/gpui` is gpui 0.2.2 with one change: its Windows shaders are compiled at run time (D3DCompile), so the
-exe builds without fxc.exe. `vendor/xattr` fixes a libc constant. Both keep their own licences (Apache-2.0,
-MIT).
+`vendor/gpui` is gpui 0.2.2 with two changes: its Windows shaders are compiled at run time (D3DCompile), so the
+exe builds without fxc.exe, and on Linux its renderer makes a new window surface when the old one is lost.
+`vendor/blade-graphics` is blade-graphics 0.7.1, changed to report a lost surface (ERROR_SURFACE_LOST_KHR, seen on
+KDE Wayland) instead of panicking. `vendor/xattr` fixes a libc constant. Each keeps its own licence (Apache-2.0,
+MIT). The changes are marked "Casio Unlocked patch".
 
 Optional build-time settings (environment):
 
@@ -90,6 +97,8 @@ At run time, `CU_NO_UPDATE=1` turns off the update check.
   (`src/sg.rs`); Windows over SCSI pass-through (`src/spt.rs`).
 - `src/payload.rs`: the packed files, their SHA-256 check, which OS image fits which model, the app list.
 - `src/storage.rs`, `src/storage_win.rs`, `src/apps.rs`: USB Flash mode: the drive, free space, copy, eject.
+- `src/cudb.rs`: My files: notes, sheets, tables, pictures and PDFs converted for CG100+, its index merged.
+- `src/layout.rs`, `src/files.rs`: the 15 MB storage: which layout the calculator has, the files saved and put back.
 - `src/link.rs`, `src/usbfs.rs`, `src/lz.rs`: Update CG100+ over CG100+'s own USB link (Linux).
 - `src/update.rs`: the app's own update (`latest.json`, SHA-256 check, swap, restart).
 - `src/selftest.rs`: every job against the mock calculator, plus the OS images' CASIO checksums.
@@ -105,6 +114,8 @@ ported over by hand: keep each one small and about one thing, and say what was r
 ## Credits
 
 - gint and the fxSDK by Lephenixnoir.
+- giac by Bernard Parisse (GPL-3.0-or-later), in CG100+ on 15 MB storage.
+- PDFs in My files are drawn with [hayro](https://github.com/LaurenzV/hayro) by Laurenz Stampfl (MIT/Apache-2.0).
 - CGDoom by MPoupe and Lephenixnoir, from id Software's DOOM.
 - Duet by Yatis and Lephenixnoir.
 - Maverick Bird by Lephenixnoir, after Terry Cavanagh.
@@ -118,7 +129,8 @@ The other CG100 ports, CG100+, Pips and the Bad Apple player are by Casio Unlock
 ## Licence
 
 LGPL-3.0-or-later: see `LICENSE` (the GNU Lesser General Public License v3) and `COPYING` (the GNU General
-Public License v3 it builds on). The payload files are not covered by it.
+Public License v3 it builds on). The payload files are not covered by it. CG100+ is GPL-3.0-or-later from 1.0.0;
+its source is at [cg100-plus](https://github.com/PointOfPressure/cg100-plus).
 
 Not affiliated with CASIO. Jailbreaking can leave a calculator needing a reflash; use at your own risk.
 

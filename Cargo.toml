@@ -1,6 +1,6 @@
 [package]
 name = "casio-unlocked"
-version = "0.5.17"
+version = "1.0.0"
 edition = "2024"
 description = "fx-CG100 jailbreak installer"
 license = "LGPL-3.0-or-later"
@@ -17,6 +17,9 @@ gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "w
 ruzstd = "0.9"
 sha2 = "0.10"
 anyhow = "1"
+# My files (src/cudb.rs): pictures in (gpui already builds image 0.25 with these), PDFs drawn in pure Rust.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+hayro = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -50,6 +53,10 @@ xattr = { path = "vendor/xattr" }
 # gpui 0.2.2 with Windows shaders compiled at run time (D3DCompile) instead of by fxc.exe at build time,
 # so the Windows exe can be cross-built from Linux. Patch: vendor/gpui/src/platform/windows/directx_renderer.rs.
 gpui = { path = "vendor/gpui" }
+# blade-graphics 0.7.1 without the panics on a lost window surface (ERROR_SURFACE_LOST_KHR: KDE Wayland, 16 Dec):
+# the surface is marked lost and gpui's renderer (vendor/gpui blade_renderer.rs) makes a new one. Patch places
+# are marked "Casio Unlocked patch" in vendor/blade-graphics/src/vulkan/{mod,surface,command}.rs.
+blade-graphics = { path = "vendor/blade-graphics" }
 
 [features]
 # test only: CU_FAKE_DRIVE=/dev/loopN makes a loop device stand in for the calculator drive

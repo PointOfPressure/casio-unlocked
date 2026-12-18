@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod apps;
+mod cudb;
 mod device;
 mod files;
 mod job;
@@ -27,6 +28,8 @@ casio-unlocked selftest [--capture FILE] [--dump DIR]
 casio-unlocked version    prints its version (the self-update runs it on a new build)
 casio-unlocked latest FILE
                           reads a latest.json as the self-update does: this platform's entry
+casio-unlocked cudb DIR FILE...
+                          My files: converts notes, sheets, tables, pictures and PDFs into DIR/CUDB/ as the Apps step does
 casio-unlocked drivetest  Linux: finds, mounts, re-reads and ejects the calculator's drive (USB Flash), writes nothing
 casio-unlocked info       live, read-only: handshake and OS version, then ends the session
 casio-unlocked dryrun [restore|storage]
@@ -79,6 +82,7 @@ fn main() {
             }
         },
         Some("selftest") => selftest::run(opt("--capture"), opt("--dump")),
+        Some("cudb") => cudb::cli(&args[1..]),
         #[cfg(target_os = "linux")]
         Some("drivetest") => storage::drivetest(),
         Some("--helper") => {

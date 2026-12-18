@@ -9,7 +9,8 @@ use crate::proto::{self, CheckOpts, Event, Fail, Stage, Transport, Write};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Job {
     pub action: Action,
-    /// Jailbreak with the 15 MB storage (experimental).
+    /// Jailbreak with the 15 MB storage (the default; only model 876 on 02.20 can take it, any other calculator
+    /// gets the normal jailbreak, see `prepare`).
     pub storage: bool,
     pub known: Known,
 }
@@ -155,8 +156,6 @@ impl Msg {
     }
 }
 
-const NOT_220: &str = "Storage unlock is only for a model 876 on 02.20. Nothing was written. Jailbreak without it first (that puts 02.20 on), then run the storage unlock.";
-
 /// Once the calc is known: the model/version rule, its storage layout, then the image for this
 /// job, checked, with the calc's 6-byte ID in it. Shared by the flash job and `dryrun`, so both decide the
 /// same way. `ask`: ask the flasher about the calc's memory (off on the last tries, see device.rs).
@@ -169,18 +168,16 @@ pub fn prepare(
     ev: &mut dyn FnMut(Event),
 ) -> proto::R<(Kit, Write)> {
     let k = payload::pick(&boot[proto::ID_IN_BOOT..], ver).map_err(Fail::Refused)?;
+    let found = if ask { layout::probe(tr, boot)? } else { Found::Unknown };
+    // No version: the calc skipped device info (the flasher was running already) or has no OS any more.
+    let on_220 = ver.map_or(found != Found::Unknown, |v| v.starts_with("02.20")) || matches!(found, Found::NoOs(_));
+    let job = plain_unless_220(job, k, on_220, ev);
     let name = if job.storage {
-        k.storage_image().ok_or_else(|| Fail::Refused(NOT_220.into()))?
+        k.storage_image().ok_or_else(|| Fail::Refused("no 15 MB image for this model".into()))?
     } else {
         k.image_for(job.action).map_err(Fail::Refused)?
     };
-    let found = if ask { layout::probe(tr, boot)? } else { Found::Unknown };
     ev(layout::log_line(found, job.known, job.want()));
-    // No version: the calc skipped device info (the flasher was running already) or has no OS any more.
-    let on_220 = ver.map_or(found != Found::Unknown, |v| v.starts_with("02.20")) || matches!(found, Found::NoOs(_));
-    if job.storage && !on_220 {
-        return Err(Fail::Refused(NOT_220.into()));
-    }
     let wipe = layout::decide(found, job.known, job.want())?;
     ev(Event::Image(name.into()));
     let mut img = payload::get(name).map_err(|e| Fail::Proto(e.to_string()))?;
@@ -196,6 +193,16 @@ pub fn prepare(
         ev(Event::Status("no OS on the calc and its storage is blank: writing the OS".into()));
     }
     Ok((k, Write { img, wipe }))
+}
+
+/// The 15 MB storage only exists for a model 876 on 02.20. Any other calculator gets the normal jailbreak, with
+/// no error (an 876 on another version is on 02.20 after it, and the next Jailbreak makes it 15 MB).
+pub fn plain_unless_220(job: Job, k: Kit, on_220: bool, ev: &mut dyn FnMut(Event)) -> Job {
+    if !job.storage || (k.storage_image().is_some() && on_220) {
+        return job;
+    }
+    ev(Event::Status(format!("15 MB storage: not for model {}{}, so the normal jailbreak", k.model(), if on_220 { "" } else { " off 02.20" })));
+    Job { storage: false, ..job }
 }
 
 /// Runs the whole OS write on an open transport. Every outcome ends in exactly one Done or Failed.

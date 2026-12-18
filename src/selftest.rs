@@ -60,8 +60,13 @@ pub fn run(capture: Option<&str>, dump_dir: Option<&str>) -> i32 {
     for k in [Kit::M876, Kit::M875] {
         let (jb, st) = (payload::get(k.image()).unwrap(), payload::get(k.stock_image().unwrap()).unwrap());
         let diff: Vec<usize> = (0..OS_END).filter(|&i| jb[i] != st[i]).collect();
-        let hook_only = !diff.is_empty() && diff.iter().all(|&i| i >= 0x330000 && i < 0x3B0000 || i >= 0xB00000 && i < 0xB00400 || (0xB5FFF8..0xB5FFFC).contains(&i));
-        check(&format!("{}: differs from jailbreak only in the hook", k.stock_image().unwrap()), hook_only, format!("{} bytes", diff.len()));
+        // The hook block at 0xB00000 (loader stub, then v1pwr's power-off hook at 0xB01000), and the two words
+        // v1pwr points at it: SHIFT AC and Auto Power Off (cu-loader tools/make-os.py). Nothing else may change.
+        let sites: [usize; 2] = if k == Kit::M876 { [0x22D444, 0x29C7F0] } else { [0x1D295C, 0x238B2C] };
+        let allowed = |i: usize| (0x330000..0x3B0000).contains(&i) || (0xB00000..0xB02000).contains(&i) || (0xB5FFF8..0xB5FFFC).contains(&i) || sites.iter().any(|&s| (s..s + 4).contains(&i));
+        let hook_only = !diff.is_empty() && diff.iter().all(|&i| allowed(i));
+        let outside: Vec<String> = diff.iter().filter(|&&i| !allowed(i)).take(8).map(|i| format!("{i:X}")).collect();
+        check(&format!("{}: differs from jailbreak only in the hook and its 2 power-off sites", k.stock_image().unwrap()), hook_only, format!("{} bytes{}", diff.len(), if outside.is_empty() { String::new() } else { format!("; outside {outside:?}") }));
     }
 
     // --- Python parity: same setup as cg100_restore.py's selftest, once per built-in image
@@ -246,6 +251,7 @@ pub fn run(capture: Option<&str>, dump_dir: Option<&str>) -> i32 {
     apps_checks(&mut check);
     update_checks(&mut check);
     selfupdate_checks(&mut check);
+    cudb_checks(&mut check);
     // For tools/lz-parity.sh: CG100+ as packed for the cable, to compare with cg100-remote's lzpack.py.
     if let Some(d) = dump_dir {
         std::fs::write(format!("{d}/rust-CGOS.g3a.lz"), crate::lz::pack(&payload::get("CGOS.g3a").unwrap())).expect("dump");
@@ -420,19 +426,34 @@ fn storage_checks(check: &mut dyn FnMut(&str, bool, String)) {
         ("flasher not asked, no drive seen", calc(&big, v220, Some(Data::Big)), job(rest, false, None, false), false, Why::NeedFiles),
         ("no OS, files in the 15 MB layout, plain jailbreak", no_os(Some(Data::Big)), job(jail, false, None, false), true, Why::Refused),
         ("no OS, files in the stock layout, storage unlock", no_os(Some(Data::Stock)), job(jail, true, None, false), true, Why::Refused),
-        ("storage unlock on 02.00", { let mut m = calc(&jb, b"02.00.0212", Some(Data::Stock)); m.flash[VER_IN_IMAGE..][..10].copy_from_slice(b"02.00.0212"); m }, job(jail, true, Some(Layout::Stock), true), true, Why::Refused),
     ];
     for (what, mut m, j, ask, want) in cases {
         let before = m.flash.clone();
         let msgs = go(&mut m, j, ask);
         check(&format!("storage: stops, nothing erased: {what}"), matches!(msgs.last(), Some(Msg::Failed(w, _)) if *w == want) && untouched(&m, &before), format!("{:?}", msgs.last()));
     }
+    // --- 1.0.0: the 15 MB storage is Jailbreak's default. A calculator that can't take it (anything but model 876
+    // on 02.20) gets the normal jailbreak: no error, its files untouched, and it says so in the log.
     {
+        let said = |msgs: &[Msg], what: &str| msgs.iter().any(|x| matches!(x, Msg::Ev(Event::Status(s)) if s.starts_with("15 MB storage: not for") && s.contains(what)));
         let mut m = calc(&jb, b"02.00.0202", Some(Data::Stock));
         m.flash[ID_IN_BOOT..ID_IN_BOOT + 6].copy_from_slice(b"875\0\0U");
+        m.flash[VER_IN_IMAGE..][..10].copy_from_slice(b"02.00.0202");
         let before = m.flash.clone();
-        let msgs = go(&mut m, job(jail, true, Some(Layout::Stock), true), true);
-        check("storage: stops, nothing erased: storage unlock on an 875", matches!(msgs.last(), Some(Msg::Failed(Why::Refused, s)) if s.contains("876")) && untouched(&m, &before), format!("{:?}", msgs.last()));
+        let msgs = go(&mut m, job(jail, true, None, false), true);
+        let k875 = payload::get(Kit::M875.image()).unwrap();
+        check("storage default on an 875: the normal jailbreak, OS only, files untouched", msgs.last() == Some(&Msg::Done(jail, Kit::M875)) && m.regions == [OS] && user_is(&m, &before) && os_is(&m, &k875) && said(&msgs, "875"), format!("{:?}", msgs.last()));
+        let mut m = calc(&jb, b"02.00.0212", Some(Data::Stock));
+        m.flash[VER_IN_IMAGE..][..10].copy_from_slice(b"02.00.0212");
+        let before = m.flash.clone();
+        let msgs = go(&mut m, job(jail, true, None, false), true);
+        check("storage default on an 876 on 02.00: the normal jailbreak (02.20, 4.7 MB), files untouched", msgs.last() == Some(&Msg::Done(jail, Kit::M876)) && m.regions == [OS] && user_is(&m, &before) && os_is(&m, &jb) && said(&msgs, "off 02.20"), format!("{:?}", msgs.last()));
+        let msgs: Vec<String> = msgs.iter().map(|x| x.line()).collect();
+        check("storage default fallback: helper lines round trip", msgs.iter().all(|l| Msg::parse(l).is_some_and(|x| x.line() == *l)), String::new());
+        let mut m = calc(&jb, v220, Some(Data::Stock));
+        let msgs = go(&mut m, job(jail, true, None, false), true);
+        check("storage default on an 876 on 02.20 with files: asks for them first, nothing written", matches!(msgs.last(), Some(Msg::Failed(Why::NeedFiles, _))) && wrs(&m) == 0, format!("{:?}", msgs.last()));
+        check("storage default: Legacy storage gives the plain job", job(jail, false, None, false).want() == Layout::Stock && job(jail, true, None, false).want() == Layout::Big, String::new());
     }
 
     // --- the fallback tries go by the drive's size
@@ -602,7 +623,7 @@ fn files_checks(check: &mut dyn FnMut(&str, bool, String)) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&grow, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&grow, fs::Permissions::from_mode(0o000)).unwrap();
         if unsafe { libc::geteuid() } != 0 {
             let r = files::save(&drive, &pc, "w", &mut |_, _| {});
             check("files: save: a file that can't be read -> error naming it", matches!(r, Err(Fail::Read(ref n, _)) if n == "CGOS.g3a"), format!("{:?}", r.err()));
@@ -628,8 +649,8 @@ fn apps_checks(check: &mut dyn FnMut(&str, bool, String)) {
     let m875 = payload::get("menu-875.bin").unwrap();
     check("apps: menu read from mpm.bin (none / 1.1), 875 gets the same menu", menu_kind(None) == Menu::Missing && menu_kind(Some(&m876)) == Menu::Ok && m875 == m876, String::new());
     let old = b"an old add-in menu".to_vec();
-    check("apps: Add apps copies no menu", apps::plan(None, &apps::default_picks(true)) == [("CGOS.g3a", "CGOS.g3a")], String::new());
-    check("apps: 875 gets only its menu", apps::plan(Some(Kit::M875.menu_bin()), &apps::default_picks(Kit::M875.apps_supported())) == [("menu-875.bin", "mpm.bin")], String::new());
+    check("apps: Add apps copies no menu", apps::plan(None, &apps::default_picks(true), false) == [("CGOS.g3a", "CGOS.g3a")], String::new());
+    check("apps: 875 gets only its menu", apps::plan(Some(Kit::M875.menu_bin()), &apps::default_picks(Kit::M875.apps_supported()), false) == [("menu-875.bin", "mpm.bin")], String::new());
 
     let base = std::env::temp_dir().join(format!("cu-selftest-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
@@ -644,7 +665,7 @@ fn apps_checks(check: &mut dyn FnMut(&str, bool, String)) {
     fs::write(drive.join("mpm.bin"), &old).unwrap();
     fs::write(drive.join("CGOS.g3a"), b"an older CG100+").unwrap();
     let all = vec![true; APPS.len()];
-    let plan = apps::plan(Some("menu-876.bin"), &all);
+    let plan = apps::plan(Some("menu-876.bin"), &all, false);
     let look = apps::look(&drive, 10_000_000);
     check("apps: fake drive: unknown menu seen", look.menu == Menu::Ok && look.menu_is.is_none(), String::new());
     let files: Vec<_> = plan.iter().map(|&(s, d)| crate::storage::Copy { name: d.into(), data: payload::get(s).unwrap() }).collect();
@@ -665,18 +686,44 @@ fn apps_checks(check: &mut dyn FnMut(&str, bool, String)) {
     fs::create_dir_all(&drive).unwrap();
     fs::write(drive.join(CG100P_CFG), &cfg).unwrap();
     fs::write(drive.join("mpm.bin"), &m876).unwrap();
-    let plan = apps::plan(None, &all);
+    let plan = apps::plan(None, &all, false);
     let free = 1_000_000;
     let look = apps::look(&drive, free);
     check("apps: space check refuses before Copy", look.need(&plan) > free, format!("needs {} B, {free} free", look.need(&plan)));
     let r = apps::install(&drive, free, &plan, &mut |_, _| {});
     let names: Vec<_> = fs::read_dir(&drive).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     check("apps: copy refuses too, nothing written", matches!(r, Err(apps::Fail::NoSpace { .. })) && names.len() == 2 && fs::read(drive.join(CG100P_CFG)).ok() == Some(cfg), format!("{names:?}"));
-    let one = apps::plan(None, &apps::default_picks(true));
+    let one = apps::plan(None, &apps::default_picks(true), false);
     // The drive above: CG100+ fits in its clusters + 100 KB, all apps don't (CG100+ grows with every build).
     let free = crate::storage::extra("CGOS.g3a", payload::size("CGOS.g3a"), None) + 100_000;
     let look = apps::look(&drive, free);
     check("apps: CG100+ alone fits where all apps don't", look.need(&plan) > free && look.need(&one) <= free && apps::install(&drive, free, &one, &mut |_, _| {}).is_ok(), format!("{free} B free"));
+
+    // 1.0.0: on a 15 MB storage CG100+ is the build with giac (it runs from flash under this loader), under the
+    // same name; on 4.7 MB the normal one. Add apps brings our older loaders up to date and leaves others alone.
+    use crate::layout::{BIG_BYTES, STOCK_BYTES};
+    let giac = payload::get("CGOS-giac.g3a");
+    check("apps: CG100+ with giac unpacks, SHA-256 ok, bigger than 2 MiB", giac.as_ref().is_ok_and(|g| g.len() as u64 == payload::size("CGOS-giac.g3a") && g.len() > 2 << 20 && g[..0x20] != [0u8; 0x20]), format!("{} B", payload::size("CGOS-giac.g3a")));
+    check("apps: 15 MB drive gets CG100+ with giac as CGOS.g3a, 4.7 MB the normal one", apps::plan(None, &apps::default_picks(true), true) == [("CGOS-giac.g3a", "CGOS.g3a")] && apps::cgos_src(apps::is_big(BIG_BYTES)) == "CGOS-giac.g3a" && apps::cgos_src(apps::is_big(STOCK_BYTES)) == "CGOS.g3a" && apps::update_list(true) == [("CGOS-giac.g3a", "CGOS.g3a")], String::new());
+    let drive = base.join("big");
+    fs::create_dir_all(&drive).unwrap();
+    fs::write(drive.join(CG100P_CFG), b"settings").unwrap();
+    // The real old loaders aren't in this build; a stand-in with its hash in a list of the same shape.
+    let old_loader = b"a loader from 0.5.17".to_vec();
+    fs::write(drive.join("mpm.bin"), &old_loader).unwrap();
+    let mut look = apps::look_sized(&drive, 14_000_000, BIG_BYTES);
+    let list = payload::old_loaders();
+    let fake = payload::sha256_hex(&old_loader);
+    check("apps: old loader list: 4 SHA-256s, not this build's loader, nor a menu that isn't ours", list.len() == 4 && list.iter().all(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())) && !payload::old_loader(&m876) && !payload::old_loader(b"an old add-in menu") && !look.old_loader && payload::old_loader_in(&old_loader, &[fake.as_str()]), String::new());
+    look.old_loader = true; // as for a real 0.5.17 loader
+    let one_big = apps::plan(Some("menu-876.bin"), &apps::default_picks(true), look.big);
+    let r = apps::install(&drive, 14_000_000, &one_big, &mut |_, _| {});
+    let again = apps::look_sized(&drive, 0, BIG_BYTES);
+    check("apps: 15 MB drive: giac CG100+ and the new loader land, old loader kept as .bak", r.is_ok() && fs::read(drive.join("CGOS.g3a")).ok() == giac.ok() && fs::read(drive.join("mpm.bin")).ok().as_ref() == Some(&m876) && fs::read(drive.join("mpm.bin.bak")).ok() == Some(old_loader.clone()) && again.installed(apps::CGOS) && again.need(&one_big) == 0, format!("{r:?}"));
+    check("apps: the same drive read as 4.7 MB wants the normal CG100+", !apps::look_sized(&drive, 0, STOCK_BYTES).installed(apps::CGOS), String::new());
+    check("apps: app size follows the drive", apps::app_bytes(apps::CGOS, true) == payload::size("CGOS-giac.g3a") && apps::app_bytes(apps::CGOS, false) == payload::size("CGOS.g3a"), String::new());
+    let r = apps::update(&drive, 0, true, &mut |_, _| {});
+    check("apps: Update CG100+ on the 15 MB drive: already the giac one, nothing written", r.as_ref().ok() == Some(&apps::Updated::Same), format!("{r:?}"));
 
     let _ = fs::remove_dir_all(&base);
 }
@@ -769,19 +816,19 @@ fn update_checks(check: &mut dyn FnMut(&str, bool, String)) {
     let look = apps::look(&drive, 3_000_000);
     let exact = crate::storage::bytes_needed(&drive, &[crate::storage::Copy { name: "CGOS.g3a".into(), data: raw.clone() }]);
     check("update: space from sizes = space from bytes", look.need(apps::UPDATE) == exact && !look.installed(apps::CGOS), format!("{exact} B"));
-    let r = apps::update(&drive, 3_000_000, &mut |_, _| {});
+    let r = apps::update(&drive, 3_000_000, false, &mut |_, _| {});
     let after = snapshot(&drive);
     check("update: fake drive: CGOS.g3a replaced byte for byte", r.as_ref().ok() == Some(&apps::Updated::Copied) && fs::read(drive.join("CGOS.g3a")).ok().as_ref() == Some(&raw), format!("{r:?}"));
     check("update: every other file the same (CG100P.CFG, menu, saves), no new file", others(&before) == others(&after) && before.len() == after.len(), format!("{} files", after.len()));
     let t1 = fs::metadata(drive.join("CGOS.g3a")).and_then(|m| m.modified()).ok();
-    let r = apps::update(&drive, 0, &mut |_, _| {});
+    let r = apps::update(&drive, 0, false, &mut |_, _| {});
     let t2 = fs::metadata(drive.join("CGOS.g3a")).and_then(|m| m.modified()).ok();
     check("update: again -> already there, nothing written (0 free is fine)", r.as_ref().ok() == Some(&apps::Updated::Same) && t1 == t2 && snapshot(&drive) == after && apps::look(&drive, 0).installed(apps::CGOS), format!("{r:?}"));
 
     let drive = base.join("fresh");
     fs::create_dir_all(&drive).unwrap();
     fs::write(drive.join(CG100P_CFG), b"settings").unwrap();
-    let r = apps::update(&drive, 3_000_000, &mut |_, _| {});
+    let r = apps::update(&drive, 3_000_000, false, &mut |_, _| {});
     let names: Vec<String> = snapshot(&drive).into_iter().map(|(n, _)| n).collect();
     check("update: no CG100+ yet -> copied, CG100P.CFG kept", r.is_ok() && names == ["CG100P.CFG", "CGOS.g3a"] && fs::read(drive.join(CG100P_CFG)).ok().as_deref() == Some(&b"settings"[..]), format!("{names:?}"));
 
@@ -791,9 +838,9 @@ fn update_checks(check: &mut dyn FnMut(&str, bool, String)) {
     fs::write(drive.join("CGOS.g3a"), vec![1u8; 4000]).unwrap();
     let before = snapshot(&drive);
     let need = apps::look(&drive, 0).need(apps::UPDATE);
-    let r = apps::update(&drive, need - 1, &mut |_, _| {});
+    let r = apps::update(&drive, need - 1, false, &mut |_, _| {});
     check("update: one cluster short -> refused, old CG100+ and the rest untouched", matches!(r, Err(apps::Fail::NoSpace { .. })) && snapshot(&drive) == before, format!("needs {need} B more"));
-    let r = apps::update(&drive, need, &mut |_, _| {});
+    let r = apps::update(&drive, need, false, &mut |_, _| {});
     check("update: exactly enough -> copied", r.is_ok() && fs::read(drive.join("CGOS.g3a")).ok().as_ref() == Some(&raw) && fs::read(drive.join(CG100P_CFG)).ok().as_deref() == Some(&b"settings"[..]), String::new());
     let _ = fs::remove_dir_all(&base);
 }
@@ -877,4 +924,270 @@ fn selfupdate_checks(check: &mut dyn FnMut(&str, bool, String)) {
     check("self-update: latest.json refused when wrong (14 cases)", took.is_empty(), format!("{took:?}"));
     let deep = "[".repeat(100) + &"]".repeat(100);
     check("self-update: deep nesting refused, no stack overflow", parse_json(&deep).is_none(), String::new());
+}
+
+/// A small PDF made here (2 pages, a blue box on the first), so the selftest needs no files from outside.
+fn tiny_pdf() -> Vec<u8> {
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>".to_string(),
+        {
+            let s = "0 0 1 rg 20 20 60 40 re f";
+            format!("<< /Length {} >>\nstream\n{s}\nendstream", s.len())
+        },
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 200] /Contents 6 0 R >>".to_string(),
+        {
+            let s = "1 0 0 rg 0 0 100 20 re f";
+            format!("<< /Length {} >>\nstream\n{s}\nendstream", s.len())
+        },
+    ];
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut at = vec![];
+    for (i, o) in objs.iter().enumerate() {
+        at.push(out.len());
+        out.extend(format!("{} 0 obj\n{o}\nendobj\n", i + 1).bytes());
+    }
+    let x = out.len();
+    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).bytes());
+    for a in at {
+        out.extend(format!("{a:010} 00000 n \n").bytes());
+    }
+    out.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).bytes());
+    out
+}
+
+/// My files (src/cudb.rs): each kind converted, bad files refused without harm, the index merged, the space check.
+fn cudb_checks(check: &mut dyn FnMut(&str, bool, String)) {
+    use crate::cudb::{self, Kind};
+    use std::fs;
+    use std::path::Path;
+    let base = std::env::temp_dir().join(format!("cu-selftest-cudb-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let src = base.join("src");
+    fs::create_dir_all(&src).unwrap();
+    let put = |n: &str, d: &[u8]| {
+        fs::write(src.join(n), d).unwrap();
+        src.join(n)
+    };
+    let conv = |p: &Path| cudb::convert(p, |_, _| {});
+
+    let kinds: Vec<_> = ["a.txt", "a.MD", "a.markdown", "a.csv", "a.png", "a.JPG", "a.jpeg", "a.pdf", "a.mp3", "a.docx", "noext"]
+        .iter()
+        .map(|n| cudb::kind_of(Path::new(n)))
+        .collect();
+    check(
+        "my files: kinds by extension (.docx, .mp3 and no extension refused)",
+        kinds == [Some(Kind::Note), Some(Kind::Note), Some(Kind::Note), Some(Kind::Table), Some(Kind::Image), Some(Kind::Image), Some(Kind::Image), Some(Kind::Pdf), None, None, None],
+        String::new(),
+    );
+
+    // packets: a run, a literal stretch, a run over 128, 130 different pixels
+    let mut o = vec![];
+    cudb::encode_row(&[1, 1, 1, 2], &mut o);
+    let mut o2 = vec![];
+    cudb::encode_row(&[7; 300], &mut o2);
+    let mut o3 = vec![];
+    cudb::encode_row(&(0..130u16).collect::<Vec<_>>(), &mut o3);
+    check(
+        "my files: row packets as docs/cudb.md (runs, literals, 128 caps)",
+        o == [130, 0, 1, 0, 0, 2] && o2 == [255, 0, 7, 255, 0, 7, 171, 0, 7] && o3.len() == 2 + 2 * 130 && o3[0] == 127 && o3[257] == 1,
+        format!("{o:?} {o2:?}"),
+    );
+
+    // text
+    let note = conv(&put("Revision notes.txt", b"Costs \xa3 5 \x96 caf\xe9\r\nline 2\r\n"));
+    check(
+        "my files: Windows-1252 note -> UTF-8, CRLF -> LF, title from the name",
+        note.as_ref().is_ok_and(|i| i.kind == Kind::Note && i.ext == ".TXT" && i.title == "Revision notes" && i.data == "Costs £ 5 – café\nline 2\n".as_bytes()),
+        format!("{:?}", note.as_ref().map(|i| String::from_utf8_lossy(&i.data).into_owned())),
+    );
+    let sheet = conv(&put("Formulae.md", b"# Calculus\n\nThe derivative of $x^n$ is $nx^{n-1}$.\n"));
+    let md = conv(&put("plain.md", b"# Just text\nIt costs \\$5 or \\$6.\n"));
+    let txt = conv(&put("dollars.txt", b"$x$ and $y$\n"));
+    check(
+        "my files: .md with $maths$ -> sheet; without (or \\$) -> note .MD; .txt stays a note",
+        sheet.as_ref().is_ok_and(|i| i.kind == Kind::Sheet && i.ext == ".MD")
+            && md.as_ref().is_ok_and(|i| i.kind == Kind::Note && i.ext == ".MD")
+            && txt.as_ref().is_ok_and(|i| i.kind == Kind::Note && i.ext == ".TXT"),
+        String::new(),
+    );
+    let csv = conv(&put("Results.csv", b"Name,Score\nA,1\nB,\"2,5\"\n"));
+    let csv_bad = conv(&put("bad.csv", b"Name,Note\nA,\"two\nlines\"\n"));
+    check(
+        "my files: table kept as it is; a quoted cell over a line end refused",
+        csv.as_ref().is_ok_and(|i| i.kind == Kind::Table && i.ext == ".CSV" && i.data == b"Name,Score\nA,1\nB,\"2,5\"\n") && csv_bad.is_err(),
+        format!("{csv_bad:?}"),
+    );
+    let long = conv(&put("long.txt", &vec![b'a'; 70_000]));
+    check("my files: a 70 KB note is copied, with a note that the calculator shows 64 KB", long.as_ref().is_ok_and(|i| i.note.as_deref().is_some_and(|n| n.contains("64 KB"))), String::new());
+
+    // pictures
+    let mut im = image::RgbaImage::from_pixel(300, 200, image::Rgba([255, 0, 0, 0]));
+    for y in 50..150 {
+        for x in 100..200 {
+            im.put_pixel(x, y, image::Rgba([0, 90, 200, 255]));
+        }
+    }
+    let png = src.join("Circle.png");
+    im.save(&png).unwrap();
+    let pic = conv(&png);
+    let back = pic.as_ref().ok().and_then(|i| cudb::decode_page(&i.data, 0).ok());
+    let px = |b: &(u32, u32, Vec<u8>), x: u32, y: u32| {
+        let i = ((y * b.0 + x) * 3) as usize;
+        [b.2[i], b.2[i + 1], b.2[i + 2]]
+    };
+    check(
+        "my files: PNG -> .CUI round trip, see-through -> white, colours to RGB565",
+        pic.as_ref().is_ok_and(|i| i.kind == Kind::Image && i.ext == ".CUI" && i.pages == 1 && i.note.is_none())
+            && back.as_ref().is_some_and(|b| b.0 == 300 && b.1 == 200 && px(b, 5, 5) == [248, 252, 248] && px(b, 150, 100) == [0, 88, 200]),
+        format!("{:?}", back.as_ref().map(|b| (b.0, b.1, px(b, 5, 5), px(b, 150, 100)))),
+    );
+    let jpg = src.join("Big photo.jpg");
+    image::RgbImage::from_pixel(3000, 2000, image::Rgb([30, 160, 60])).save(&jpg).unwrap();
+    let big = conv(&jpg);
+    let bb = big.as_ref().ok().and_then(|i| cudb::decode_page(&i.data, 0).ok());
+    check(
+        "my files: 3000 x 2000 JPEG fitted to 972 x 648 (into 1152 x 648)",
+        bb.as_ref().is_some_and(|b| (b.0, b.1) == (972, 648)) && big.as_ref().is_ok_and(|i| i.note.as_deref() == Some("made 972 x 648 (it was 3000 x 2000)")),
+        format!("{:?}", big.as_ref().map(|i| i.note.clone())),
+    );
+
+    // PDF
+    let pdf_bytes = tiny_pdf();
+    let pdf = conv(&put("Sheet 1.pdf", &pdf_bytes));
+    let p0 = pdf.as_ref().ok().and_then(|i| cudb::decode_page(&i.data, 0).ok());
+    let p1 = pdf.as_ref().ok().and_then(|i| cudb::decode_page(&i.data, 1).ok());
+    check(
+        "my files: PDF -> 2 pages, 768 wide (tall page capped by width too), drawn",
+        pdf.as_ref().is_ok_and(|i| i.kind == Kind::Pdf && i.pages == 2)
+            && p0.as_ref().is_some_and(|b| (b.0, b.1) == (768, 384) && px(b, 192, 230) == [0, 0, 248] && px(b, 20, 20) == [248, 252, 248])
+            && p1.as_ref().is_some_and(|b| b.0 == 768 && b.1 == 1536 && px(b, 300, 1500) == [248, 0, 0]),
+        format!("{:?} {:?}", p0.as_ref().map(|b| (b.0, b.1, px(b, 192, 230))), p1.as_ref().map(|b| (b.0, b.1))),
+    );
+
+    // bad files: refused, said why, nothing panics
+    fs::create_dir_all(src.join("folder.txt")).unwrap();
+    let bad = [
+        ("broken.png", put("broken.png", &b"\x89PNG\r\n\x1a\nnot really"[..].repeat(10))),
+        ("png named .jpg", {
+            let p = src.join("photo.jpg");
+            fs::copy(&png, &p).unwrap();
+            p
+        }),
+        ("broken.pdf", put("broken.pdf", b"%PDF-1.4\n garbage")),
+        ("half a PDF", put("half.pdf", &pdf_bytes[..pdf_bytes.len() / 2])),
+        ("empty.txt", put("empty.txt", b"")),
+        ("binary .txt", put("binary.txt", b"abc\0def")),
+        ("a folder", src.join("folder.txt")),
+        ("song.mp3", put("song.mp3", b"ID3")),
+        ("2 MB .txt", put("huge.txt", &vec![b'a'; 2 << 20])),
+        ("missing", src.join("gone.png")),
+    ];
+    let mut said = vec![];
+    for (what, p) in &bad {
+        match conv(p) {
+            Err(e) if !e.is_empty() => said.push(format!("{what}: {e}")),
+            other => said.push(format!("{what}: TOOK IT {:?}", other.map(|i| i.kind))),
+        }
+    }
+    // A PNG named .jpg is still a picture, and hayro rebuilds half a PDF's missing xref: both may be taken.
+    // Everything else must be refused; nothing may panic (a panic would end the selftest here).
+    let wrong: Vec<_> = said.iter().filter(|s| s.contains("TOOK IT") && !s.starts_with("png named .jpg") && !s.starts_with("half a PDF")).collect();
+    check("my files: 8 bad files refused with a reason, 2 odd ones no panic", wrong.is_empty() && said.len() == bad.len(), format!("{wrong:?}"));
+
+    // the drive: index, merge, names, space
+    let items: Vec<_> = [&note, &sheet, &csv, &pic, &pdf].iter().map(|r| r.as_ref().unwrap().clone()).collect();
+    let drive = base.join("drive");
+    fs::create_dir_all(&drive).unwrap();
+    fs::write(drive.join("CGOS.g3a"), b"app").unwrap();
+    let plan = cudb::plan(&cudb::read_drive(&drive), &items).unwrap();
+    let need = cudb::need(&drive, &plan);
+    let r = cudb::install(&drive, need - 1, &items, &mut |_, _| {});
+    check("my files: one byte short -> refused, nothing written", matches!(r, Err(cudb::Fail::NoSpace { .. })) && !drive.join("CUDB").exists(), format!("{r:?} needs {need}"));
+    let r = cudb::install(&drive, need, &items, &mut |_, _| {});
+    let index = fs::read_to_string(drive.join("CUDB/INDEX.TXT")).unwrap_or_default();
+    let want = "CUDB 1\nnote\tREVISION.TXT\tRevision notes\nsheet\tFORMULAE.MD\tFormulae\ntable\tRESULTS.CSV\tResults\nimage\tCIRCLE.CUI\tCircle\npdf\tSHEET_1.CUI\tSheet 1\n";
+    check(
+        "my files: exactly enough -> 5 copied, INDEX.TXT last, the files byte for byte",
+        r == Ok(5) && index == want && plan.files.last().is_some_and(|c| c.name == "CUDB/INDEX.TXT") && fs::read(drive.join("CUDB/CIRCLE.CUI")).ok() == Some(items[3].data.clone()),
+        format!("{r:?} {index:?}"),
+    );
+    let t1 = fs::metadata(drive.join("CUDB/INDEX.TXT")).and_then(|m| m.modified()).ok();
+    let r = cudb::install(&drive, 0, &items, &mut |_, _| {});
+    let t2 = fs::metadata(drive.join("CUDB/INDEX.TXT")).and_then(|m| m.modified()).ok();
+    check("my files: the same files again -> nothing to copy (0 free is fine)", r == Ok(0) && t1 == t2, format!("{r:?}"));
+
+    // a different file with a name already used, a file there that the index doesn't list, a comment kept
+    fs::write(drive.join("CUDB/INDEX.TXT"), format!("{want}# my own comment\n")).unwrap();
+    fs::write(drive.join("CUDB/RESULTS1.CSV"), b"left over").unwrap();
+    let csv2 = conv(&put("Results.csv", b"Name,Score\nC,3\n")).unwrap();
+    let r = cudb::install(&drive, u64::MAX, &[csv2], &mut |_, _| {});
+    let index = fs::read_to_string(drive.join("CUDB/INDEX.TXT")).unwrap_or_default();
+    check(
+        "my files: merge keeps every line; a taken name -> RESULTS2.CSV",
+        r == Ok(1) && index == format!("{want}# my own comment\ntable\tRESULTS2.CSV\tResults\n") && fs::read(drive.join("CUDB/RESULTS1.CSV")).ok().as_deref() == Some(&b"left over"[..]),
+        format!("{r:?} {index:?}"),
+    );
+
+    let snap = |d: &Path| {
+        let mut v: Vec<_> = fs::read_dir(d.join("CUDB")).unwrap().flatten().map(|e| (e.file_name(), fs::read(e.path()).unwrap())).collect();
+        v.sort();
+        v
+    };
+    let one = vec![items[0].clone()];
+    let mut refused = vec![];
+    for (what, idx) in [
+        ("newer version", "CUDB 2\n".to_string()),
+        ("not an index", "hello\n".to_string()),
+        ("200 entries", format!("CUDB 1\n{}", (0..200).map(|i| format!("note\tN{i}.TXT\tN{i}\n")).collect::<String>())),
+        ("32 KB index", format!("CUDB 1\n{}", "# padding padding padding padding\n".repeat(1000))),
+    ] {
+        fs::write(drive.join("CUDB/INDEX.TXT"), &idx).unwrap();
+        let before = snap(&drive);
+        let r = cudb::install(&drive, u64::MAX, &one, &mut |_, _| {});
+        refused.push((what, matches!(r, Err(cudb::Fail::Refused(_))) && snap(&drive) == before));
+    }
+    check("my files: refused, nothing written: newer index, not an index, 200 entries, 32 KB", refused.iter().all(|r| r.1), format!("{refused:?}"));
+    // Apps and My files together: one space check before anything is written.
+    let cg = crate::payload::get("CGOS.g3a").unwrap();
+    let list = [("CGOS.g3a", "CGOS.g3a")];
+    let both = base.join("both");
+    fs::create_dir_all(&both).unwrap();
+    let apps_need = crate::storage::bytes_needed(&both, &[crate::storage::Copy { name: "CGOS.g3a".into(), data: cg.clone() }]);
+    let mine_need = cudb::need(&both, &cudb::plan(&cudb::read_drive(&both), &items).unwrap());
+    let need = apps_need + mine_need;
+    let r = crate::apps::install_all(&both, need - 1, &list, &items, &mut |_, _| {});
+    let empty = fs::read_dir(&both).unwrap().count() == 0;
+    check("my files + apps: one byte short of both -> refused, nothing written (not even the app)", r == Err(crate::apps::Fail::NoSpace { need, free: need - 1 }) && empty, format!("{r:?}"));
+    fs::create_dir_all(both.join("CUDB")).unwrap();
+    fs::write(both.join("CUDB/INDEX.TXT"), "CUDB 2\n").unwrap();
+    let r = crate::apps::install_all(&both, u64::MAX, &list, &items, &mut |_, _| {});
+    check("my files + apps: a newer index -> refused before the app is copied", matches!(r, Err(crate::apps::Fail::Refused(_))) && !both.join("CGOS.g3a").exists(), format!("{r:?}"));
+    fs::remove_dir_all(both.join("CUDB")).unwrap();
+    let r = crate::apps::install_all(&both, need, &list, &items, &mut |_, _| {});
+    check(
+        "my files + apps: exactly enough -> CG100+ and 5 files, read back",
+        r == Ok(5) && fs::read(both.join("CGOS.g3a")).ok() == Some(cg.clone()) && fs::read(both.join("CUDB/SHEET_1.CUI")).ok() == Some(items[4].data.clone()),
+        format!("{r:?} needs {need}"),
+    );
+
+    let names: Vec<_> = ["Notes", "Notes", "Notes!", "  ", "été 2025 — maths", "ABCDEFGHIJKLMNOP"]
+        .iter()
+        .map(|t| cudb::Item { src: Default::default(), kind: Kind::Note, title: t.to_string(), ext: ".TXT", data: t.as_bytes().to_vec(), pages: 0, note: None })
+        .collect();
+    let fresh = cudb::Have { index: None, files: vec![] };
+    let p = cudb::plan(&fresh, &names).unwrap();
+    let got: Vec<_> = p.files.iter().map(|c| c.name.as_str()).collect();
+    check(
+        "my files: 8.3 names, unique (NOTES, NOTES1, NOTES2, FILE, T_2025_M, ABCDEFGH)",
+        got == ["CUDB/NOTES.TXT", "CUDB/NOTES1.TXT", "CUDB/NOTES2.TXT", "CUDB/FILE.TXT", "CUDB/T_2025_M.TXT", "CUDB/ABCDEFGH.TXT", "CUDB/INDEX.TXT"],
+        format!("{got:?}"),
+    );
+    check(
+        "my files: titles from names (40 characters, no TABs)",
+        cudb::title_of(Path::new("/x/a\tb.txt")) == "a b" && cudb::title_of(Path::new(&format!("/x/{}.txt", "é".repeat(50)))).chars().count() == 40,
+        String::new(),
+    );
+    let _ = fs::remove_dir_all(&base);
 }

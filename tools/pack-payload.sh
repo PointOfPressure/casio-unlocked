@@ -43,6 +43,9 @@ done
 pack cu/mpm.bin                        menu-876.bin
 pack cu/mpm.bin                        menu-875.bin
 pack apps/CGOS.g3a                     CGOS.g3a
+# CG100+ with giac (cg100-addins tools/build-giac.sh, 1.0.0): ~4.7 MB, runs from flash under the loader's flash
+# mode, so it only goes on a 15 MB storage (apps.rs picks it by the drive's size; it lands as CGOS.g3a).
+pack apps/CGOS-giac.g3a                CGOS-giac.g3a
 pack apps/CGDoom.g3a                   CGDoom.g3a
 pack apps/DOOM1.WAD                    DOOM1.WAD
 pack apps/BadApple.g3a                 BadApple.g3a

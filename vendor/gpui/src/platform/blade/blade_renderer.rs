@@ -15,6 +15,27 @@ use std::sync::Arc;
 
 const MAX_FRAME_TIME_MS: u32 = 10000;
 
+/// Casio Unlocked patch: the window's raw handles, kept so a lost surface can be made again (blade-graphics
+/// used to panic with ERROR_SURFACE_LOST_KHR when KDE Wayland's compositor or the displays changed).
+#[derive(Clone, Copy)]
+struct SurfaceHandles {
+    window: raw_window_handle::RawWindowHandle,
+    display: raw_window_handle::RawDisplayHandle,
+}
+
+impl raw_window_handle::HasWindowHandle for SurfaceHandles {
+    fn window_handle(&self) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+        // Valid as long as the window: the renderer is destroyed with it.
+        Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(self.window) })
+    }
+}
+
+impl raw_window_handle::HasDisplayHandle for SurfaceHandles {
+    fn display_handle(&self) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
+        Ok(unsafe { raw_window_handle::DisplayHandle::borrow_raw(self.display) })
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GlobalParams {
@@ -341,6 +362,8 @@ pub struct BladeRenderer {
     path_intermediate_msaa_texture: Option<gpu::Texture>,
     path_intermediate_msaa_texture_view: Option<gpu::TextureView>,
     rendering_parameters: RenderingParameters,
+    handles: Option<SurfaceHandles>,
+    last_remake: Option<std::time::Instant>,
 }
 
 impl BladeRenderer {
@@ -361,6 +384,11 @@ impl BladeRenderer {
             .gpu
             .create_surface_configured(window, surface_config)
             .map_err(|err| anyhow::anyhow!("Failed to create surface: {err:?}"))?;
+        let handles = window
+            .window_handle()
+            .ok()
+            .zip(window.display_handle().ok())
+            .map(|(w, d)| SurfaceHandles { window: w.as_raw(), display: d.as_raw() });
 
         let command_encoder = context.gpu.create_command_encoder(gpu::CommandEncoderDesc {
             name: "main",
@@ -427,7 +455,42 @@ impl BladeRenderer {
             path_intermediate_msaa_texture,
             path_intermediate_msaa_texture_view,
             rendering_parameters,
+            handles,
+            last_remake: None,
         })
+    }
+
+    /// Casio Unlocked patch: the surface was lost. Makes a new one for the same window (at most twice a
+    /// second). false: not this time; the frame is skipped, never a panic.
+    #[cfg(not(target_os = "macos"))]
+    fn remake_surface(&mut self) -> bool {
+        if self.last_remake.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(500)) {
+            return false;
+        }
+        self.last_remake = Some(std::time::Instant::now());
+        let Some(h) = self.handles else { return false };
+        self.wait_for_gpu();
+        log::warn!("window surface lost: making a new one");
+        eprintln!("window surface lost: making a new one");
+        let new = match self.gpu.create_surface(&h) {
+            Ok(s) => s,
+            Err(err) => {
+                log::error!("new surface: {err:?}");
+                return false;
+            }
+        };
+        let mut old = std::mem::replace(&mut self.surface, new);
+        self.gpu.destroy_surface(&mut old);
+        let size = Size { width: DevicePixels(self.surface_config.size.width as i32), height: DevicePixels(self.surface_config.size.height as i32) };
+        self.update_drawable_size_impl(size, true);
+        if self.surface.is_lost() {
+            return false;
+        }
+        self.pipelines.destroy(&self.gpu);
+        self.pipelines = BladePipelines::new(&self.gpu, self.surface.info(), self.rendering_parameters.path_sample_count);
+        log::warn!("window surface made again");
+        eprintln!("window surface made again");
+        true
     }
 
     fn wait_for_gpu(&mut self) {
@@ -641,13 +704,22 @@ impl BladeRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) {
-        self.command_encoder.start();
-        self.atlas.before_frame(&mut self.command_encoder);
-
+        #[cfg(not(target_os = "macos"))]
+        if self.surface.is_lost() && !self.remake_surface() {
+            return;
+        }
+        // Casio Unlocked patch: the frame first, so a surface found lost here leaves nothing half recorded;
+        // the next draw makes a new surface.
         let frame = {
             profiling::scope!("acquire frame");
             self.surface.acquire_frame()
         };
+        #[cfg(not(target_os = "macos"))]
+        if self.surface.is_lost() {
+            return;
+        }
+        self.command_encoder.start();
+        self.atlas.before_frame(&mut self.command_encoder);
         self.command_encoder.init_texture(frame.texture());
 
         let globals = GlobalParams {
