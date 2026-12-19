@@ -1,4 +1,4 @@
-Casio Unlocked 1.0.1, for the fx-CG100 / Graph Math+ (model 876; model 875 on 02.00.0202 or 02.00.2202).
+Casio Unlocked 1.0.2, for the fx-CG100 / Graph Math+ (model 876; model 875 on 02.00.0202 or 02.00.2202).
 Jailbreak: installs the add-in menu (HOME, then TOOLS), then lets you pick apps: CG100+, DOOM, Bad Apple and beta games.
   On a model 876 with OS 02.20 it also makes the storage 15 MB instead of 4.7 MB, and CG100+ comes with giac.
   You plug in 3 times (USB Flash: your files are copied to this computer; OS Update: the OS is written;
