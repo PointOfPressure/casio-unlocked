@@ -5,23 +5,24 @@
 
 **Help, bug reports and new apps: [join the Discord](https://discord.gg/RHapgDBtj7)**.
 
-The desktop app that jailbreaks the CASIO fx-CG100 / Graph Math+. One Rust binary per platform (Windows 10/11
-x64 and Linux x86_64), with a [GPUI](https://www.gpui.rs) window. It does this:
+The desktop app that jailbreaks the CASIO fx-CG100 / Graph Math+. Rust binaries for Windows 10/11 x64,
+Linux x86_64 and macOS (the tested build is macOS x86_64), with a [GPUI](https://www.gpui.rs) window. It does this:
 
 - **Jailbreak**: writes CASIO's OS with the add-in menu hook over CASIO's own OS Update protocol, then copies the
   add-in menu and the apps you tick in USB Flash mode. Open the
   menu on the calculator with HOME, then TOOLS.
 - **15 MB storage**: on a model 876 with 02.20, Jailbreak also makes the storage 15 MB instead of 4.7 MB (the files
-  on it are copied to the computer first and put back after), and CG100+ comes with giac. Other models and versions
-  get the normal jailbreak. Tick **Legacy storage (4.7 MB)** to keep the storage as it was.
+  on it are copied to the computer first and put back after), and CG100+ comes with giac. Builds made with
+  `--features storage-875` do the same for a model 875 on 02.00. Other models and versions get the normal
+  jailbreak. Tick **Legacy storage (4.7 MB)** to keep the storage as it was.
 - **Restore stock OS**: writes CASIO's unmodified OS back. Files on the calculator stay.
 - **Add apps**: copies games and apps to a calculator that's already jailbroken, without writing the OS.
 - **My files**: in the Apps step (and in Add apps), drop notes (.txt, .md), formula sheets (.md), tables (.csv),
   pictures (.png, .jpg) and PDFs on the window. The app converts them on the computer into the form CG100+'s
   Database > My files reads (`src/cudb.rs`; the format is `docs/cudb.md` in CG100+), shows the space they take,
   checks it fits with the apps, and copies them. Nothing is uploaded.
-- **Update CG100+**: replaces CG100+ with the version inside the app (in USB Flash mode, or on Linux over
-  CG100+'s own USB link while it runs).
+- **Update CG100+**: replaces CG100+ with the version inside the app (in USB Flash mode, or over CG100+'s own
+  USB link while it runs on Linux and in the macOS build).
 
 If a flash stops before anything is written (on Windows usually error 55, a calculator still settling on USB),
 the app waits and tries again by itself, up to 3 more times. It never retries once the write has started.
@@ -92,9 +93,18 @@ freetype). The Windows exe cross-builds from Linux with mingw:
 cargo build --release                                   # Linux
 CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
   cargo build --release --target x86_64-pc-windows-gnu  # Windows exe
+cargo build --release --features storage-875            # macOS/Linux with 15 MB for model 875
 target/release/casio-unlocked selftest                  # offline: mock calculator, no device needed
+cargo run --release --features storage-875 -- selftest          # offline, 875 feature on
 tools/make-dist.sh                                      # both builds, both selftests (wine), dist/
 ```
+
+On macOS, build with the same `cargo build --release --features storage-875` command. The macOS binary uses
+`rusb`; it needs no kernel driver and no root rights. The update check is off by default in local builds if
+`CU_NO_UPDATE=1` is set.
+
+The `storage-875` feature adds the 875's 15 MB image and lets an 875 with no OS be repaired. It has passed
+the offline mock selftest but has not been run on a real 875; say so in any PR or bug report.
 
 `vendor/gpui` is gpui 0.2.2 with two changes: its Windows shaders are compiled at run time (D3DCompile), so the
 exe builds without fxc.exe, and on Linux its renderer makes a new window surface when the old one is lost.
@@ -111,15 +121,20 @@ At run time, `CU_NO_UPDATE=1` turns off the update check.
 
 ## Layout
 
+`docs/REVERSE-ENGINEERING.md` records what the original CASIO installer does and which checked-in code
+reproduces each part.
+
 - `src/main.rs`: start-up, the `selftest` command, the root helper on Linux.
 - `src/proto.rs`: CASIO's OS Update protocol (packets, sequence, a mock calculator for the selftest).
 - `src/device.rs`, `src/job.rs`: the flash job and its retries; Linux runs it as root through pkexec, over SG_IO
-  (`src/sg.rs`); Windows over SCSI pass-through (`src/spt.rs`).
+  (`src/sg.rs`); Windows over SCSI pass-through (`src/spt.rs`); macOS directly over `rusb` (`src/mac.rs`).
 - `src/payload.rs`: the packed files, their SHA-256 check, which OS image fits which model, the app list.
-- `src/storage.rs`, `src/storage_win.rs`, `src/apps.rs`: USB Flash mode: the drive, free space, copy, eject.
+- `src/storage.rs`, `src/storage_win.rs`, `src/storage_mac.rs`, `src/apps.rs`: USB Flash mode: the drive, free
+  space, copy, eject.
 - `src/cudb.rs`: My files: notes, sheets, tables, pictures and PDFs converted for CG100+, its index merged.
 - `src/layout.rs`, `src/files.rs`: the 15 MB storage: which layout the calculator has, the files saved and put back.
-- `src/link.rs`, `src/usbfs.rs`, `src/lz.rs`: Update CG100+ over CG100+'s own USB link (Linux).
+- `src/link.rs`, `src/usbfs.rs`, `src/mac_link.rs`, `src/lz.rs`: Update CG100+ over CG100+'s own USB link
+  (Linux and macOS).
 - `src/update.rs`: the app's own update (`latest.json`, SHA-256 check, swap, restart).
 - `src/selftest.rs`: every job against the mock calculator, plus the OS images' CASIO checksums.
 - `src/ui.rs`: the window. `src/log.rs`: `casio-unlocked.log`.

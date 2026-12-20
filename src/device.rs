@@ -25,6 +25,8 @@ pub fn usb() -> Usb {
     let (pids, link) = (crate::sg::casio_products(), crate::usbfs::find().is_some());
     #[cfg(windows)]
     let (pids, link) = (crate::spt::casio_products(), crate::spt::link_present());
+    #[cfg(target_os = "macos")]
+    let (pids, link) = (crate::mac::casio_products(), false);
     classify(&pids, link)
 }
 
@@ -61,12 +63,19 @@ fn open() -> proto::R<crate::spt::SptTransport> {
     crate::spt::SptTransport::open()
 }
 
+#[cfg(target_os = "macos")]
+fn open() -> proto::R<crate::mac::MacTransport> {
+    crate::mac::MacTransport::open()
+}
+
 /// The calc's USB identity, to tell when it has stopped coming and going.
 fn calc_id() -> Option<String> {
     #[cfg(windows)]
     return crate::spt::find_calc().map(|(_, id)| id);
     #[cfg(target_os = "linux")]
     return crate::sg::find_calc().map(|(p, pid, dev)| format!("{p} {pid} {dev}"));
+    #[cfg(target_os = "macos")]
+    return crate::mac::find_casio_bsd_node().map(|(p, pid)| format!("{p} {pid}"));
 }
 
 /// Waits until the same calc has been on USB for 2.5 s (it drops off and comes back after a failed
@@ -133,6 +142,10 @@ pub fn start_flash(job: Job) -> mpsc::Receiver<Msg> {
     });
     #[cfg(target_os = "linux")]
     std::thread::spawn(move || linux_helper(&job.arg(), tx));
+    #[cfg(target_os = "macos")]
+    std::thread::spawn(move || flash_retrying(job, &mut |m| {
+        let _ = tx.send(m);
+    }));
     rx
 }
 
@@ -148,6 +161,10 @@ pub fn start_rescue() -> mpsc::Receiver<Msg> {
     });
     #[cfg(target_os = "linux")]
     std::thread::spawn(move || linux_helper("rescue", tx));
+    #[cfg(target_os = "macos")]
+    std::thread::spawn(move || {
+        let _ = tx.send(rescue());
+    });
     rx
 }
 
@@ -162,7 +179,7 @@ fn rescue() -> Msg {
 
 /// Runs `self --helper <arg>` (through pkexec unless `direct`) and hands each stdout line to `on_line`,
 /// which returns true for a final result. Returns (got a result, exit status), or Err if it didn't start.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_helper(arg: &str, direct: bool, on_line: &mut dyn FnMut(&str) -> bool) -> Result<(bool, Option<i32>), String> {
     use std::io::BufRead;
     use std::process::{Command, Stdio};
@@ -259,6 +276,26 @@ pub fn start_cable_update() -> mpsc::Receiver<UpMsg> {
     });
     #[cfg(windows)]
     let _ = tx.send(UpMsg::Failed(UpFail::Helper("the cable link needs a driver Windows doesn't have".into())));
+    #[cfg(target_os = "macos")]
+    std::thread::spawn(move || {
+        let mut on_line = |line: &str| match UpMsg::parse(line) {
+            Some(m) => {
+                let end = matches!(m, UpMsg::Done(_) | UpMsg::Failed(_));
+                let _ = tx.send(m);
+                end
+            }
+            None => {
+                log::line(&format!("helper: {line}"));
+                false
+            }
+        };
+        let m = match run_helper("update", true, &mut on_line) {
+            Ok((true, _)) => return,
+            Ok((false, s)) => UpMsg::Failed(UpFail::Helper(format!("the helper stopped (exit {s:?})"))),
+            Err(e) => UpMsg::Failed(UpFail::Helper(e)),
+        };
+        let _ = tx.send(m);
+    });
     rx
 }
 
@@ -299,6 +336,23 @@ fn helper_update() -> i32 {
         let _ = data;
         send(UpMsg::Failed(UpFail::Helper("the cable link needs a driver Windows doesn't have".into())));
         1
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut pipe = match crate::mac_link::MacLink::open() {
+            Ok(p) => p,
+            Err(e) => {
+                log::line(&format!("link: {e}"));
+                send(UpMsg::Failed(UpFail::NoLink));
+                return 1;
+            }
+        };
+        let r = link::put(&mut pipe, link::NAME, &data, &mut |e| send(UpMsg::Ev(e)));
+        send(match r {
+            Ok(s) => UpMsg::Done(s),
+            Err(f) => UpMsg::Failed(f),
+        });
+        0
     }
 }
 

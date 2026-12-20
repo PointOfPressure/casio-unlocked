@@ -167,8 +167,8 @@ pub fn prepare(
     boot: &[u8],
     ev: &mut dyn FnMut(Event),
 ) -> proto::R<(Kit, Write)> {
-    let k = payload::pick(&boot[proto::ID_IN_BOOT..], ver).map_err(Fail::Refused)?;
     let found = if ask { layout::probe(tr, boot)? } else { Found::Unknown };
+    let k = payload::pick(&boot[proto::ID_IN_BOOT..], ver, matches!(found, Found::NoOs(_))).map_err(Fail::Refused)?;
     // No version: the calc skipped device info (the flasher was running already) or has no OS any more.
     let on_220 = ver.map_or(found != Found::Unknown, |v| v.starts_with("02.20")) || matches!(found, Found::NoOs(_));
     let job = plain_unless_220(job, k, on_220, ev);
@@ -195,10 +195,11 @@ pub fn prepare(
     Ok((k, Write { img, wipe }))
 }
 
-/// The 15 MB storage only exists for a model 876 on 02.20. Any other calculator gets the normal jailbreak, with
-/// no error (an 876 on another version is on 02.20 after it, and the next Jailbreak makes it 15 MB).
+/// The 15 MB storage only exists for a model 876 on 02.20, and in storage-875 builds for an 875 (payload::pick
+/// lets it through on 02.00, or with no OS when the flasher read its ID). Any other calculator gets the normal
+/// jailbreak, with no error (an 876 on another version is on 02.20 after it, and the next Jailbreak makes it 15 MB).
 pub fn plain_unless_220(job: Job, k: Kit, on_220: bool, ev: &mut dyn FnMut(Event)) -> Job {
-    if !job.storage || (k.storage_image().is_some() && on_220) {
+    if !job.storage || (k.storage_image().is_some() && (on_220 || k == Kit::M875)) {
         return job;
     }
     ev(Event::Status(format!("15 MB storage: not for model {}{}, so the normal jailbreak", k.model(), if on_220 { "" } else { " off 02.20" })));

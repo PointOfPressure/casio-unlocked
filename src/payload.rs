@@ -33,6 +33,8 @@ const FILES: &[(&str, &[u8])] = &[
     zst!("os-2.20-stock-876.bin.patch"),
     zst!("os-2.00-stock-875.bin.patch"),
     zst!("os-2.20-cu-876-storage.bin.patch"),
+    #[cfg(feature = "storage-875")]
+    zst!("os-2.00-cu-875-storage.bin.patch"),
 ];
 
 /// Files cut out of a built-in file: (name, container, offset). Length comes from SIZES. Both OS images
@@ -51,6 +53,9 @@ const DERIVED: &[(&str, &str, &str)] = &[
     // The storage unlock: the jailbreak image with tools/make-storage-patch.py run on it (142 blocks, 119
     // of them files). tools/prove-storage.py compares it with the image tested on a calculator.
     ("os-2.20-cu-876-storage.bin", "os-2.20-cu-876.bin", "os-2.20-cu-876-storage.bin.patch"),
+    // The same unlock moved to the 875's 02.00 (tools/make-storage-875.py). Not yet run on a calculator.
+    #[cfg(feature = "storage-875")]
+    ("os-2.00-cu-875-storage.bin", "os-2.00-cu-875.bin", "os-2.00-cu-875-storage.bin.patch"),
 ];
 
 const SUMS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/payload/SHA256SUMS"));
@@ -190,9 +195,13 @@ impl Kit {
             Kit::M875 => Some("os-2.00-stock-875.bin"),
         }
     }
-    /// The jailbreak OS with 15 MB of storage. Only the 876's 02.20 has the patch.
+    /// The jailbreak OS with 15 MB of storage. The 875's is only in builds with the storage-875 feature, until
+    /// it has been run on a real 875.
     pub fn storage_image(self) -> Option<&'static str> {
-        (self == Kit::M876).then_some("os-2.20-cu-876-storage.bin")
+        match self {
+            Kit::M876 => Some("os-2.20-cu-876-storage.bin"),
+            Kit::M875 => cfg!(feature = "storage-875").then_some("os-2.00-cu-875-storage.bin"),
+        }
     }
     pub fn image_for(self, a: Action) -> Result<&'static str, String> {
         match a {
@@ -226,9 +235,12 @@ impl Kit {
     }
 }
 
-/// The only place the model/version rule lives, for Jailbreak and Restore alike. Err = why not, and
+/// The only place the model/version rule lives, for Jailbreak and Restore alike. `no_os` means the
+/// flasher read the calc's ID but there was no OS to report a version (a cut-off write or a left-running
+/// flasher). With the 875 storage image built in, that is enough to accept an 875: the layout probe
+/// has already checked its files, and the image is checked again before any write. Err = why not, and
 /// what to post in the server's bugs channel.
-pub fn pick(model: &[u8], ver: Option<&str>) -> Result<Kit, String> {
+pub fn pick(model: &[u8], ver: Option<&str>, no_os: bool) -> Result<Kit, String> {
     let ask = |what: String| {
         format!(
             "{what} Nothing was written. Post \"Model {}, {}\" in the server's bugs channel, with your bootcode date if you know it.",
@@ -242,6 +254,7 @@ pub fn pick(model: &[u8], ver: Option<&str>) -> Result<Kit, String> {
             Some(v) if v.starts_with("02.00.0202") || v.starts_with("02.00.2202") => Ok(Kit::M875),
             // 02.10 on 875: a 02.10 image has never run on an 875 (CG100-KNOWLEDGE 23), so no.
             Some(v) => Err(ask(format!("Model 875 on {v} isn't supported yet. Only 02.00.0202 and 02.00.2202 are."))),
+            None if no_os && cfg!(feature = "storage-875") => Ok(Kit::M875),
             None => Err(ask("Model 875 didn't report its OS version, so it can't be checked.".into())),
         },
         b"877" => Err(ask("Model 877 isn't supported yet.".into())),
