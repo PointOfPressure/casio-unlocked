@@ -246,7 +246,12 @@ pub fn run(capture: Option<&str>, dump_dir: Option<&str>) -> i32 {
     }
     check("restore: no unproven image is offered", [Kit::M876, Kit::M875].iter().all(|k| k.image_for(Action::Restore).is_ok_and(|n| n.contains("stock"))), String::new());
 
-    storage_checks(&mut check);
+    for k in [Kit::M876, Kit::M875] {
+        if k.storage_image().is_some() {
+            storage_checks(k, &mut |name: &str, cond: bool, detail: String| check(&format!("{}: {name}", k.model()), cond, detail));
+        }
+    }
+    storage_fallback_checks(&mut check);
     files_checks(&mut check);
     apps_checks(&mut check);
     update_checks(&mut check);
@@ -286,22 +291,25 @@ pub fn run(capture: Option<&str>, dump_dir: Option<&str>) -> i32 {
 
 /// The storage unlock's OS writes on mock calcs with the whole 32 MB of flash: what's asked, what's blanked,
 /// in which order, and everything that has to stop before the first erase.
-fn storage_checks(check: &mut dyn FnMut(&str, bool, String)) {
+fn storage_checks(kit: Kit, check: &mut dyn FnMut(&str, bool, String)) {
     use crate::layout::{self, BIG_BYTES, Data, Found, Known, Layout, STOCK_BYTES};
 
-    const ID: &[u8; 6] = b"876\0\0\xAA";
+    // The calc's ID, its version, where its storage config is, and the bytes the patch changes (without the checksum).
+    let (id, ver, cfg, changed): (&[u8; 6], &[u8], usize, usize) = match kit {
+        Kit::M876 => (b"876\0\0\xAA", b"02.20.0202", 0x3A_EF02, 67),
+        Kit::M875 => (b"875\0\0U", b"02.00.0202", 0x34_9EAA, 67),
+    };
     const FLASH: usize = 0x200_0000;
     let user = (USER_ADDR - 0xA000_0000) as usize;
-    let big_name = Kit::M876.storage_image().unwrap();
-    let (jb, stock, big) = (payload::get(Kit::M876.image()).unwrap(), payload::get(Kit::M876.stock_image().unwrap()).unwrap(), payload::get(big_name).unwrap());
+    let big_name = kit.storage_image().unwrap();
+    let (jb, stock, big) = (payload::get(kit.image()).unwrap(), payload::get(kit.stock_image().unwrap()).unwrap(), payload::get(big_name).unwrap());
 
     // --- the image
     let (want, got) = os_checksum(&big);
     check(&format!("{big_name}: OS checksum {got:08X}"), want == got, String::new());
     let diff: Vec<usize> = (0..OS_END).filter(|&i| jb[i] != big[i]).collect();
-    check("storage: image is our jailbreak + the storage patch", diff.len() == 67 + diff.iter().filter(|i| (0xB5FFF8..0xB5FFFC).contains(*i)).count(), format!("{} bytes", diff.len()));
+    check("storage: image is our jailbreak + the storage patch", diff.len() == changed + diff.iter().filter(|i| (0xB5FFF8..0xB5FFFC).contains(*i)).count(), format!("{} bytes", diff.len()));
     check("storage: config bytes: jailbreak and CASIO stock, storage image big", layout::config_of(&jb) == Some(Layout::Stock) && layout::config_of(&stock) == Some(Layout::Stock) && layout::config_of(&big) == Some(Layout::Big), String::new());
-    check("storage: only model 876 has the image", Kit::M875.storage_image().is_none(), String::new());
 
     // --- the layout from the drive's size
     let sizes = [(STOCK_BYTES, Layout::Stock), (BIG_BYTES, Layout::Big), (13_123_584, Layout::Other), (14_131_200, Layout::Other), (8_800_000, Layout::Other), (4_766_208, Layout::Stock), (16_100_000, Layout::Other), (0, Layout::Other)];
@@ -313,7 +321,7 @@ fn storage_checks(check: &mut dyn FnMut(&str, bool, String)) {
         f[..OS_END].copy_from_slice(&os[..OS_END]);
         f[..OS_START].fill(0xFF);
         f[..BOOT_READ].fill(0x5A);
-        f[ID_IN_BOOT..ID_IN_BOOT + 6].copy_from_slice(ID);
+        f[ID_IN_BOOT..ID_IN_BOOT + 6].copy_from_slice(id);
         match data {
             Some(Data::Stock) => f[user + 0x1234..user + 0x9_0000].fill(0x11),
             Some(Data::Big) => {
@@ -331,7 +339,6 @@ fn storage_checks(check: &mut dyn FnMut(&str, bool, String)) {
     };
     let job = |action, storage, seen, saved| Job { action, storage, known: Known { seen, saved } };
     let (jail, rest) = (Action::Jailbreak, Action::Restore);
-    let v220 = &b"02.20.0202"[..];
     let os_is = |m: &MockCalc, img: &[u8]| {
         m.flash[OS_START..ID_IN_IMAGE] == img[OS_START..ID_IN_IMAGE] && m.flash[ID_IN_IMAGE + 6..OS_END] == img[ID_IN_IMAGE + 6..OS_END]
     };
@@ -349,11 +356,11 @@ fn storage_checks(check: &mut dyn FnMut(&str, bool, String)) {
         ("plain jailbreak on 15 MB", &big, Data::Big, job(jail, false, Some(Layout::Big), true), &jb),
         ("restore on 15 MB", &big, Data::Big, job(rest, false, Some(Layout::Big), true), &stock),
     ] {
-        let mut m = calc(from, v220, Some(data));
+        let mut m = calc(from, ver, Some(data));
         let msgs = go(&mut m, j, true);
-        check(&format!("storage: {what}: done"), msgs.last() == Some(&Msg::Done(j.action, Kit::M876)), format!("{:?}", msgs.last()));
+        check(&format!("storage: {what}: done"), msgs.last() == Some(&Msg::Done(j.action, kit)), format!("{:?}", msgs.last()));
         check(&format!("storage: {what}: storage blanked, then the OS, one session"), m.regions == [WIPE, OS] && term(&m) == 1 && m.writes.last() == Some(&term_ok()), format!("{:X?}", m.regions));
-        check(&format!("storage: {what}: flash: OS exact, storage all FF, bootcode kept"), os_is(&m, to) && wiped(&m) && m.flash[..BOOT_READ] == calc(from, v220, None).flash[..BOOT_READ], String::new());
+        check(&format!("storage: {what}: flash: OS exact, storage all FF, bootcode kept"), os_is(&m, to) && wiped(&m) && m.flash[..BOOT_READ] == calc(from, ver, None).flash[..BOOT_READ], String::new());
         let at = |k: &Msg| msgs.iter().position(|x| x == k);
         check(&format!("storage: {what}: says wipe, then write"), matches!((at(&Msg::Ev(Event::WipeStarted)), at(&Msg::Ev(Event::WriteStarted))), (Some(a), Some(b)) if a < b), String::new());
         let pr: Vec<_> = msgs.iter().filter_map(|x| match x { Msg::Ev(Event::Progress(n, t)) => Some((*n, *t)), _ => None }).collect();
@@ -362,7 +369,7 @@ fn storage_checks(check: &mut dyn FnMut(&str, bool, String)) {
     }
     {
         // The very packets: 57 size+address, 4992 packets of FF, 58 with their sum, then the OS's own.
-        let mut m = calc(&jb, v220, Some(Data::Stock));
+        let mut m = calc(&jb, ver, Some(Data::Stock));
         go(&mut m, job(jail, true, Some(Layout::Stock), true), true);
         let i = m.writes.iter().position(|w| matches!(parse(w), Ok((0x01, 0x57, _)))).unwrap();
         let cmd = |w: &[u8]| parse(w).unwrap().2.unwrap();
@@ -382,7 +389,7 @@ fn storage_checks(check: &mut dyn FnMut(&str, bool, String)) {
         ("storage unlock again", &big, Data::Big, job(jail, true, Some(Layout::Big), false), &big),
         ("jailbreak, files saved anyway", &jb, Data::Stock, job(jail, false, Some(Layout::Stock), true), &jb),
     ] {
-        let mut m = calc(from, v220, Some(data));
+        let mut m = calc(from, ver, Some(data));
         let before = m.flash.clone();
         let msgs = go(&mut m, j, true);
         check(&format!("storage: {what}: OS only, files untouched"), matches!(msgs.last(), Some(Msg::Done(..))) && m.regions == [OS] && user_is(&m, &before) && os_is(&m, to), format!("{:?}", msgs.last()));
@@ -392,38 +399,38 @@ fn storage_checks(check: &mut dyn FnMut(&str, bool, String)) {
     let untouched = |m: &MockCalc, before: &[u8]| m.flash == before && wrs(m) == 0 && m.writes.last() == Some(&term_err());
     let other = {
         let mut o = big.clone();
-        o[0x3A_EF03] = 127;
-        o[0x3A_EF05] = 104;
+        o[cfg + 1] = 127;
+        o[cfg + 3] = 104;
         o
     };
     // Same byte sum as CASIO's config, other numbers: must not pass for stock.
     let twin = {
         let mut o = big.clone();
-        o[0x3A_EF02..0x3A_EF0C].copy_from_slice(&[0xE1, 0x3C, 0xE2, 0x27, 0x55, 0x43, 0x15, 0x72, 0x55, 0x43]);
+        o[cfg..cfg + 10].copy_from_slice(&[0xE1, 0x3C, 0xE2, 0x27, 0x55, 0x43, 0x15, 0x72, 0x55, 0x43]);
         o
     };
     let no_os = |data| {
-        let mut m = calc(&jb, v220, data);
+        let mut m = calc(&jb, ver, data);
         m.flash[OS_START + 8..OS_START + 0x40_0000].fill(0x33);
         m.flash[OS_START..OS_START + 8].fill(0xFF);
         m.flasher_running = true; // what an app that died in the middle leaves
         m
     };
     let blind = |os: &[u8], ans: Vec<u8>| {
-        let mut m = calc(os, v220, Some(Data::Stock));
+        let mut m = calc(os, ver, Some(Data::Stock));
         m.blind_58 = Some(ans);
         m
     };
     let cases: Vec<(&str, MockCalc, Job, bool, Why)> = vec![
-        ("storage unlock, files not saved", calc(&jb, v220, Some(Data::Stock)), job(jail, true, Some(Layout::Stock), false), true, Why::NeedFiles),
-        ("plain jailbreak on 15 MB, files not saved", calc(&big, v220, Some(Data::Big)), job(jail, false, None, false), true, Why::NeedFiles),
-        ("restore on 15 MB, files not saved", calc(&big, v220, Some(Data::Big)), job(rest, false, None, false), true, Why::NeedFiles),
-        ("restore on another storage patch, files not saved", calc(&other, v220, Some(Data::Big)), job(rest, false, None, false), true, Why::NeedFiles),
-        ("a patch whose config adds up like CASIO's", calc(&twin, v220, Some(Data::Big)), job(jail, false, None, false), true, Why::NeedFiles),
-        ("drive said 4.7 MB, the calc's OS says 15 MB (another calc)", calc(&big, v220, Some(Data::Big)), job(jail, true, Some(Layout::Stock), true), true, Why::Refused),
+        ("storage unlock, files not saved", calc(&jb, ver, Some(Data::Stock)), job(jail, true, Some(Layout::Stock), false), true, Why::NeedFiles),
+        ("plain jailbreak on 15 MB, files not saved", calc(&big, ver, Some(Data::Big)), job(jail, false, None, false), true, Why::NeedFiles),
+        ("restore on 15 MB, files not saved", calc(&big, ver, Some(Data::Big)), job(rest, false, None, false), true, Why::NeedFiles),
+        ("restore on another storage patch, files not saved", calc(&other, ver, Some(Data::Big)), job(rest, false, None, false), true, Why::NeedFiles),
+        ("a patch whose config adds up like CASIO's", calc(&twin, ver, Some(Data::Big)), job(jail, false, None, false), true, Why::NeedFiles),
+        ("drive said 4.7 MB, the calc's OS says 15 MB (another calc)", calc(&big, ver, Some(Data::Big)), job(jail, true, Some(Layout::Stock), true), true, Why::Refused),
         ("flasher says yes to everything, no drive seen", blind(&big, ack()), job(jail, false, None, false), true, Why::NeedFiles),
         ("flasher says no to everything, no drive seen", blind(&big, nak04()), job(jail, false, None, false), true, Why::NeedFiles),
-        ("flasher not asked, no drive seen", calc(&big, v220, Some(Data::Big)), job(rest, false, None, false), false, Why::NeedFiles),
+        ("flasher not asked, no drive seen", calc(&big, ver, Some(Data::Big)), job(rest, false, None, false), false, Why::NeedFiles),
         ("no OS, files in the 15 MB layout, plain jailbreak", no_os(Some(Data::Big)), job(jail, false, None, false), true, Why::Refused),
         ("no OS, files in the stock layout, storage unlock", no_os(Some(Data::Stock)), job(jail, true, None, false), true, Why::Refused),
     ];
@@ -432,27 +439,11 @@ fn storage_checks(check: &mut dyn FnMut(&str, bool, String)) {
         let msgs = go(&mut m, j, ask);
         check(&format!("storage: stops, nothing erased: {what}"), matches!(msgs.last(), Some(Msg::Failed(w, _)) if *w == want) && untouched(&m, &before), format!("{:?}", msgs.last()));
     }
-    // --- 1.0.0: the 15 MB storage is Jailbreak's default. A calculator that can't take it (anything but model 876
-    // on 02.20) gets the normal jailbreak: no error, its files untouched, and it says so in the log.
+
     {
-        let said = |msgs: &[Msg], what: &str| msgs.iter().any(|x| matches!(x, Msg::Ev(Event::Status(s)) if s.starts_with("15 MB storage: not for") && s.contains(what)));
-        let mut m = calc(&jb, b"02.00.0202", Some(Data::Stock));
-        m.flash[ID_IN_BOOT..ID_IN_BOOT + 6].copy_from_slice(b"875\0\0U");
-        m.flash[VER_IN_IMAGE..][..10].copy_from_slice(b"02.00.0202");
-        let before = m.flash.clone();
+        let mut m = calc(&jb, ver, Some(Data::Stock));
         let msgs = go(&mut m, job(jail, true, None, false), true);
-        let k875 = payload::get(Kit::M875.image()).unwrap();
-        check("storage default on an 875: the normal jailbreak, OS only, files untouched", msgs.last() == Some(&Msg::Done(jail, Kit::M875)) && m.regions == [OS] && user_is(&m, &before) && os_is(&m, &k875) && said(&msgs, "875"), format!("{:?}", msgs.last()));
-        let mut m = calc(&jb, b"02.00.0212", Some(Data::Stock));
-        m.flash[VER_IN_IMAGE..][..10].copy_from_slice(b"02.00.0212");
-        let before = m.flash.clone();
-        let msgs = go(&mut m, job(jail, true, None, false), true);
-        check("storage default on an 876 on 02.00: the normal jailbreak (02.20, 4.7 MB), files untouched", msgs.last() == Some(&Msg::Done(jail, Kit::M876)) && m.regions == [OS] && user_is(&m, &before) && os_is(&m, &jb) && said(&msgs, "off 02.20"), format!("{:?}", msgs.last()));
-        let msgs: Vec<String> = msgs.iter().map(|x| x.line()).collect();
-        check("storage default fallback: helper lines round trip", msgs.iter().all(|l| Msg::parse(l).is_some_and(|x| x.line() == *l)), String::new());
-        let mut m = calc(&jb, v220, Some(Data::Stock));
-        let msgs = go(&mut m, job(jail, true, None, false), true);
-        check("storage default on an 876 on 02.20 with files: asks for them first, nothing written", matches!(msgs.last(), Some(Msg::Failed(Why::NeedFiles, _))) && wrs(&m) == 0, format!("{:?}", msgs.last()));
+        check("storage default on a calc with files: asks for them first, nothing written", matches!(msgs.last(), Some(Msg::Failed(Why::NeedFiles, _))) && wrs(&m) == 0, format!("{:?}", msgs.last()));
         check("storage default: Legacy storage gives the plain job", job(jail, false, None, false).want() == Layout::Stock && job(jail, true, None, false).want() == Layout::Big, String::new());
     }
 
@@ -462,7 +453,7 @@ fn storage_checks(check: &mut dyn FnMut(&str, bool, String)) {
         let before = m.flash.clone();
         let msgs = go(&mut m, job(jail, false, Some(Layout::Stock), false), true);
         check("storage: flasher can't say, drive was 4.7 MB: plain jailbreak goes on, files stay", matches!(msgs.last(), Some(Msg::Done(..))) && m.regions == [OS] && user_is(&m, &before), format!("{:?}", msgs.last()));
-        let mut m = calc(&jb, v220, Some(Data::Stock));
+        let mut m = calc(&jb, ver, Some(Data::Stock));
         let msgs = go(&mut m, job(jail, true, Some(Layout::Stock), true), false);
         check("storage: not asked, drive was 4.7 MB, files saved: wipe + OS", matches!(msgs.last(), Some(Msg::Done(..))) && m.regions == [WIPE, OS], format!("{:?}", msgs.last()));
     }
@@ -470,19 +461,19 @@ fn storage_checks(check: &mut dyn FnMut(&str, bool, String)) {
     // --- cut off in either part, then pressed again
     {
         let j = job(jail, true, Some(Layout::Stock), true);
-        let mut m = calc(&jb, v220, Some(Data::Stock));
+        let mut m = calc(&jb, ver, Some(Data::Stock));
         (m.unplug_after, m.unplug_in) = (Some(1500), USER_ADDR);
         let msgs = go(&mut m, j, true);
         check("storage: cable pulled while blanking: old OS still there", matches!(msgs.last(), Some(Msg::Failed(Why::WipeCut, s)) if s.starts_with("19%")) && os_is(&m, &jb) && &m.flash[OS_START..OS_START + 8] == b"CASIOWIN", format!("{:?}", msgs.last()));
-        let mut m = MockCalc::new(m.flash, v220, &[1]);
+        let mut m = MockCalc::new(m.flash, ver, &[1]);
         let msgs = go(&mut m, j, true);
         check("storage: ... pressed again: wipe + OS", matches!(msgs.last(), Some(Msg::Done(..))) && m.regions == [WIPE, OS] && os_is(&m, &big), format!("{:?}", msgs.last()));
 
-        let mut m = calc(&jb, v220, Some(Data::Stock));
+        let mut m = calc(&jb, ver, Some(Data::Stock));
         m.unplug_after = Some(1065);
         let msgs = go(&mut m, j, true);
         check("storage: cable pulled in the OS: cut off, no OS header", matches!(msgs.last(), Some(Msg::Failed(Why::CutOff, _))) && wiped(&m) && m.flash[OS_START..OS_START + 8] == [0xFF; 8], format!("{:?}", msgs.last()));
-        let mut m = MockCalc::new(m.flash, v220, &[1]);
+        let mut m = MockCalc::new(m.flash, ver, &[1]);
         m.flasher_running = true;
         // As the window sends it after a cut off write.
         let msgs = go(&mut m, job(jail, true, Some(Layout::Big), true), true);
@@ -537,6 +528,38 @@ fn storage_checks(check: &mut dyn FnMut(&str, bool, String)) {
 }
 
 /// Copying the calculator's files off and back, on plain folders standing in for its drive.
+/// 1.0.0: the 15 MB storage is Jailbreak's default. A calculator that can't take it gets the normal jailbreak: no
+/// error, its files untouched, and it says so in the log.
+fn storage_fallback_checks(check: &mut dyn FnMut(&str, bool, String)) {
+    use crate::layout::Known;
+    let user = (USER_ADDR - 0xA000_0000) as usize;
+    check("storage: model 875 has the image only with the storage-875 feature", Kit::M875.storage_image().is_some() == cfg!(feature = "storage-875"), String::new());
+    let mut cases = vec![("876 on 02.00", b"876\0\0\xAA", b"02.00.0212", Kit::M876, "off 02.20")];
+    if Kit::M875.storage_image().is_none() {
+        cases.push(("875", b"875\0\0U", b"02.00.0202", Kit::M875, "875"));
+    }
+    for (what, id, ver, kit, why) in cases {
+        let img = payload::get(kit.image()).unwrap();
+        let mut f = vec![0xFFu8; 0x200_0000];
+        f[..OS_END].copy_from_slice(&payload::get(Kit::M876.image()).unwrap()[..OS_END]);
+        f[..OS_START].fill(0xFF);
+        f[..BOOT_READ].fill(0x5A);
+        f[ID_IN_BOOT..ID_IN_BOOT + 6].copy_from_slice(id);
+        f[VER_IN_IMAGE..][..10].copy_from_slice(ver);
+        f[user + 0x1234..user + 0x9_0000].fill(0x11);
+        let before = f.clone();
+        let mut m = MockCalc::new(f, ver, &[1, 777]);
+        let mut msgs = vec![];
+        job::flash(&mut m, Job { action: Action::Jailbreak, storage: true, known: Known::default() }, true, &mut |x| msgs.push(x));
+        let said = msgs.iter().any(|x| matches!(x, Msg::Ev(Event::Status(s)) if s.starts_with("15 MB storage: not for") && s.contains(why)));
+        let os_is = m.flash[OS_START..ID_IN_IMAGE] == img[OS_START..ID_IN_IMAGE] && m.flash[ID_IN_IMAGE + 6..OS_END] == img[ID_IN_IMAGE + 6..OS_END];
+        check(&format!("storage default on an {what}: the normal jailbreak, OS only, files untouched"),
+              msgs.last() == Some(&Msg::Done(Action::Jailbreak, kit)) && m.regions == [(FLASH_ADDR, OS_END - OS_START)] && m.flash[user..] == before[user..] && os_is && said, format!("{:?}", msgs.last()));
+        let msgs: Vec<String> = msgs.iter().map(|x| x.line()).collect();
+        check(&format!("storage default on an {what}: helper lines round trip"), msgs.iter().all(|l| Msg::parse(l).is_some_and(|x| x.line() == *l)), String::new());
+    }
+}
+
 fn files_checks(check: &mut dyn FnMut(&str, bool, String)) {
     use crate::files::{self, Fail};
     use std::fs;

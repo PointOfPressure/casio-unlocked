@@ -16,6 +16,10 @@ mod selftest;
 mod sg;
 #[cfg(windows)]
 mod spt;
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(target_os = "macos")]
+mod mac_link;
 mod storage;
 mod ui;
 mod update;

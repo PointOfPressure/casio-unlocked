@@ -16,7 +16,7 @@ use crate::proto::{self, BOOT_READ, Event, Fail, R, Transport, USER_ADDR, USER_L
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Layout {
-    /// 4.7 MB: CASIO's OS, every plain jailbreak, and every OS that isn't 02.20.
+    /// 4.7 MB: CASIO's OS, every plain jailbreak, and every OS that isn't 02.20 or the 875's 02.00.
     Stock,
     /// 15.0 MB: the storage unlock (142 blocks, 119 of them files).
     Big,
@@ -79,8 +79,9 @@ pub enum Data {
 
 const P2: u32 = 0xA000_0000;
 const OS_HEAD: u32 = P2 + 0x20000;
-/// `mov #61,r1; mov #38,r2` and what follows, in 02.20's storage driver (CG100-KNOWLEDGE 28).
-const CONFIG: u32 = P2 + 0x3A_EF02;
+/// `mov #61,r1; mov #38,r2` and what follows, in each OS's storage driver (CG100-KNOWLEDGE 28). The code is the
+/// same in both, only the place differs. Every other OS has no storage patch.
+const CONFIGS: [(&[u8; 10], u32); 2] = [(b"02.20.0000", P2 + 0x3A_EF02), (b"02.00.0000", P2 + 0x34_9EAA)];
 const CONFIG_STOCK: [u8; 10] = [0xE1, 0x3D, 0xE2, 0x26, 0x55, 0x43, 0x15, 0x72, 0x55, 0x43];
 const CONFIG_BIG: [u8; 10] = [0xE1, 0x47, 0xE2, 0x77, 0x55, 0x43, 0x15, 0x72, 0x41, 0x00];
 /// The first flash past CASIO's 61 blocks, and what one blank check covers. The flasher only gives a 16-bit
@@ -90,7 +91,8 @@ const PIECE: usize = 0xF000;
 
 /// The storage config bytes as the selftest finds them in our images.
 pub fn config_of(img: &[u8]) -> Option<Layout> {
-    let at = (CONFIG - P2) as usize;
+    let ver = img.get(0x20020..0x2002A)?;
+    let at = (CONFIGS.iter().find(|(v, _)| &v[..] == ver)?.1 - P2) as usize;
     match img.get(at..at + 10)? {
         b if b == CONFIG_STOCK => Some(Layout::Stock),
         b if b == CONFIG_BIG => Some(Layout::Big),
@@ -151,15 +153,19 @@ pub fn probe(tr: &mut dyn Transport, boot: &[u8]) -> R<Found> {
         };
         return Ok(Found::NoOs(data));
     }
-    // The storage patch only exists for 02.20.
-    let l = if !p.is(OS_HEAD + 0x20, b"02.20.0000")? || p.is(CONFIG, &CONFIG_STOCK)? {
-        Layout::Stock
-    } else if p.is(CONFIG, &CONFIG_BIG)? {
-        Layout::Big
-    } else {
-        Layout::Other
-    };
-    Ok(Found::Runs(l))
+    // The storage patch only exists for these two.
+    for (ver, at) in CONFIGS {
+        if p.is(OS_HEAD + 0x20, ver)? {
+            return Ok(Found::Runs(if p.is(at, &CONFIG_STOCK)? {
+                Layout::Stock
+            } else if p.is(at, &CONFIG_BIG)? {
+                Layout::Big
+            } else {
+                Layout::Other
+            }));
+        }
+    }
+    Ok(Found::Runs(Layout::Stock))
 }
 
 /// What the app knows besides: the drive it saw in USB Flash mode, and whether its files are all saved.

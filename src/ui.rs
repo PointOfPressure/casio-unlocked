@@ -345,7 +345,7 @@ impl Installer {
             }
             "refused" => {
                 self.step = Step::Flash;
-                self.on_flash(Msg::Failed(Why::Refused, crate::payload::pick(b"875", Some("02.10.0202")).unwrap_err()));
+                self.on_flash(Msg::Failed(Why::Refused, crate::payload::pick(b"875", Some("02.10.0202"), false).unwrap_err()));
             }
             "oserror" => {
                 self.step = Step::Flash;
@@ -713,7 +713,7 @@ impl Installer {
             Msg::Ev(Event::Model(m)) => self.model = Some(m),
             Msg::Ev(Event::Image(i)) => {
                 self.kit = Some(if i.contains("875") { Kit::M875 } else { Kit::M876 });
-                self.big_image = Some(i.as_str()) == Kit::M876.storage_image();
+                self.big_image = [Kit::M876, Kit::M875].iter().any(|k| Some(i.as_str()) == k.storage_image());
             }
             Msg::Ev(Event::WipeStarted) => (self.writing, self.wiping) = (true, true),
             Msg::Ev(Event::WriteStarted) => (self.writing, self.wiping) = (true, false),
