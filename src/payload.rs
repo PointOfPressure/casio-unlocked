@@ -33,6 +33,8 @@ const FILES: &[(&str, &[u8])] = &[
     zst!("os-2.20-stock-876.bin.patch"),
     zst!("os-2.00-stock-875.bin.patch"),
     zst!("os-2.20-cu-876-storage.bin.patch"),
+    #[cfg(feature = "storage-875")]
+    zst!("os-2.00-cu-875-storage.bin.patch"),
 ];
 
 /// Files cut out of a built-in file: (name, container, offset). Length comes from SIZES. Both OS images
@@ -49,8 +51,13 @@ const DERIVED: &[(&str, &str, &str)] = &[
     ("os-2.20-stock-876.bin", "os-2.20-cu-876.bin", "os-2.20-stock-876.bin.patch"),
     ("os-2.00-stock-875.bin", "os-2.00-cu-875.bin", "os-2.00-stock-875.bin.patch"),
     // The storage unlock: the jailbreak image with tools/make-storage-patch.py run on it (142 blocks, 119
-    // of them files). tools/prove-storage.py compares it with the image tested on a calculator.
+    // of them files, and all 142 erased by the OS's Initialize All). tools/prove-storage.py compares it with the
+    // image tested on a calculator; that one still erased 61, and the fix hasn't been run on one.
     ("os-2.20-cu-876-storage.bin", "os-2.20-cu-876.bin", "os-2.20-cu-876-storage.bin.patch"),
+    // The same unlock moved to the 875's 02.00 (tools/make-storage-875.py). Without the erase fix it has run on
+    // one calculator; with it, only in an emulator.
+    #[cfg(feature = "storage-875")]
+    ("os-2.00-cu-875-storage.bin", "os-2.00-cu-875.bin", "os-2.00-cu-875-storage.bin.patch"),
 ];
 
 const SUMS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/payload/SHA256SUMS"));
@@ -142,6 +149,9 @@ pub enum Action {
     Jailbreak,
     /// CASIO's own OS, unmodified.
     Restore,
+    /// Model 875 whose OS can't read its storage any more ("File System ERROR"): blanks the storage, then
+    /// writes CASIO's 02.00 (src/recover.rs). Every file on it is lost.
+    Recover875,
 }
 
 impl Action {
@@ -149,12 +159,14 @@ impl Action {
         match self {
             Action::Jailbreak => "jailbreak",
             Action::Restore => "restore",
+            Action::Recover875 => "recover-875",
         }
     }
     pub fn from_tag(s: &str) -> Option<Action> {
         match s {
             "jailbreak" => Some(Action::Jailbreak),
             "restore" => Some(Action::Restore),
+            "recover-875" => Some(Action::Recover875),
             _ => None,
         }
     }
@@ -162,6 +174,7 @@ impl Action {
         match self {
             Action::Jailbreak => "Jailbreak",
             Action::Restore => "Restore stock OS",
+            Action::Recover875 => "Erase and restore",
         }
     }
 }
@@ -190,9 +203,13 @@ impl Kit {
             Kit::M875 => Some("os-2.00-stock-875.bin"),
         }
     }
-    /// The jailbreak OS with 15 MB of storage. Only the 876's 02.20 has the patch.
+    /// The jailbreak OS with 15 MB of storage. The 875's is only in builds with the storage-875 feature, until
+    /// it has been run on a real 875.
     pub fn storage_image(self) -> Option<&'static str> {
-        (self == Kit::M876).then_some("os-2.20-cu-876-storage.bin")
+        match self {
+            Kit::M876 => Some("os-2.20-cu-876-storage.bin"),
+            Kit::M875 => cfg!(feature = "storage-875").then_some("os-2.00-cu-875-storage.bin"),
+        }
     }
     pub fn image_for(self, a: Action) -> Result<&'static str, String> {
         match a {
@@ -200,6 +217,8 @@ impl Kit {
             Action::Restore => self.stock_image().ok_or_else(|| {
                 format!("There's no proven stock OS for model {} in this app yet, so it can't restore it. Nothing was written.", self.model())
             }),
+            Action::Recover875 if self == Kit::M875 => Ok("os-2.00-stock-875.bin"),
+            Action::Recover875 => Err("Erase and restore is only for model 875. Nothing was written.".into()),
         }
     }
     pub fn model(self) -> &'static str {
@@ -220,15 +239,18 @@ impl Kit {
             Kit::M875 => "02.00",
         }
     }
-    /// Both kits carry the clean menu. Apps stay off on 875 until they've run on one.
-    pub fn apps_supported(self) -> bool {
-        self == Kit::M876
+    /// Both kits carry the clean menu. An 875 is offered CG100+ only: the other apps haven't run on one.
+    pub fn has_app(self, a: &App) -> bool {
+        self == Kit::M876 || a.key == "cg100plus"
     }
 }
 
-/// The only place the model/version rule lives, for Jailbreak and Restore alike. Err = why not, and
+/// The only place the model/version rule lives, for Jailbreak and Restore alike. `no_os` means the
+/// flasher read the calc's ID but there was no OS to report a version (a cut-off write or a left-running
+/// flasher). With the 875 storage image built in, that is enough to accept an 875: the layout probe
+/// has already checked its files, and the image is checked again before any write. Err = why not, and
 /// what to post in the server's bugs channel.
-pub fn pick(model: &[u8], ver: Option<&str>) -> Result<Kit, String> {
+pub fn pick(model: &[u8], ver: Option<&str>, no_os: bool) -> Result<Kit, String> {
     let ask = |what: String| {
         format!(
             "{what} Nothing was written. Post \"Model {}, {}\" in the server's bugs channel, with your bootcode date if you know it.",
@@ -242,6 +264,7 @@ pub fn pick(model: &[u8], ver: Option<&str>) -> Result<Kit, String> {
             Some(v) if v.starts_with("02.00.0202") || v.starts_with("02.00.2202") => Ok(Kit::M875),
             // 02.10 on 875: a 02.10 image has never run on an 875 (CG100-KNOWLEDGE 23), so no.
             Some(v) => Err(ask(format!("Model 875 on {v} isn't supported yet. Only 02.00.0202 and 02.00.2202 are."))),
+            None if no_os && cfg!(feature = "storage-875") => Ok(Kit::M875),
             None => Err(ask("Model 875 didn't report its OS version, so it can't be checked.".into())),
         },
         b"877" => Err(ask("Model 877 isn't supported yet.".into())),

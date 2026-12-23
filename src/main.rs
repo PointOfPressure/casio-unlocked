@@ -11,11 +11,16 @@ mod log;
 mod lz;
 mod payload;
 mod proto;
+mod recover;
 mod selftest;
 #[cfg(target_os = "linux")]
 mod sg;
 #[cfg(windows)]
 mod spt;
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(target_os = "macos")]
+mod mac_link;
 mod storage;
 mod ui;
 mod update;
@@ -32,10 +37,11 @@ casio-unlocked cudb DIR FILE...
                           My files: converts notes, sheets, tables, pictures and PDFs into DIR/CUDB/ as the Apps step does
 casio-unlocked drivetest  Linux: finds, mounts, re-reads and ejects the calculator's drive (USB Flash), writes nothing
 casio-unlocked info       live, read-only: handshake and OS version, then ends the session
-casio-unlocked dryrun [restore|storage]
+casio-unlocked dryrun [restore|storage|recover-875]
                           live, no write: uploads the flasher, reads model ID and
                           storage layout, picks the jailbreak (or stock OS, or storage unlock)
-                          image, runs every check, stops";
+                          image, runs every check, stops (recover-875: the checks of
+                          Erase and restore; on a Mac, start it with sudo)";
 
 /// The release exe is a GUI app; give the command-line modes a console to print to.
 #[cfg(windows)]
@@ -93,6 +99,7 @@ fn main() {
         Some("dryrun") => match args.get(1).map(|s| s.as_str()) {
             None => device::cli(proto::Stage::Readback, job::Job::plain(payload::Action::Jailbreak)),
             Some("restore") => device::cli(proto::Stage::Readback, job::Job::plain(payload::Action::Restore)),
+            Some("recover-875") => device::cli(proto::Stage::Readback, job::Job::plain(payload::Action::Recover875)),
             Some("storage") => device::cli(
                 proto::Stage::Readback,
                 job::Job { storage: true, ..job::Job::plain(payload::Action::Jailbreak) },

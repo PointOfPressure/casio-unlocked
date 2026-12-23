@@ -3,7 +3,7 @@
 
 use crate::files::{self, Entry};
 use crate::layout::Layout;
-use crate::payload::{self, APPS, Menu};
+use crate::payload::{self, APPS, Kit, Menu};
 use crate::storage::{self, Copy};
 use std::fs;
 use std::path::Path;
@@ -20,7 +20,7 @@ pub struct Look {
     /// The drive's size and everything on it, for the steps that save the files and put them back.
     pub total: u64,
     pub files: Vec<Entry>,
-    /// A 15 MB storage: CG100+ goes on with giac (`cgos_src`).
+    /// CG100+ goes on with giac (`giac`, `cgos_src`).
     pub big: bool,
     /// Its mpm.bin is one of our older loaders: Add apps brings it up to date.
     pub old_loader: bool,
@@ -37,6 +37,16 @@ pub fn is_big(total: u64) -> bool {
     Layout::from_drive(total) == Layout::Big
 }
 
+/// Does this drive take the CG100+ with giac? It needs the 15 MB storage of an 876. An 875 always gets the normal
+/// one, whatever its storage. With no model known (Add apps, Update), only a drive that already has the big one.
+pub fn giac(root: &Path, total: u64, kit: Option<Kit>) -> bool {
+    is_big(total)
+        && match kit {
+            Some(k) => k == Kit::M876,
+            None => fs::metadata(root.join("CGOS.g3a")).is_ok_and(|m| m.len() > 2 << 20),
+        }
+}
+
 /// The payload file that goes to this drive name.
 fn src_of(dst: &'static str, big: bool) -> &'static str {
     if dst == "CGOS.g3a" { cgos_src(big) } else { dst }
@@ -51,7 +61,7 @@ pub fn app_bytes(i: usize, big: bool) -> u64 {
 pub fn look_files(root: &Path) -> anyhow::Result<Look> {
     let total = storage::total(root);
     anyhow::ensure!(total > 0, "its size can't be read");
-    Ok(Look { free: storage::free(root), menu: Menu::Ok, have: vec![], menu_is: None, total, files: files::scan(root)?, big: is_big(total), old_loader: false })
+    Ok(Look { free: storage::free(root), menu: Menu::Ok, have: vec![], menu_is: None, total, files: files::scan(root)?, big: false, old_loader: false })
 }
 
 /// Every drive name the Apps step may write.
@@ -61,12 +71,12 @@ fn all_names() -> impl Iterator<Item = &'static str> {
 
 /// Reads the drive: free space, which menu, which of our files are there and whether they're current.
 pub fn look(root: &Path, free: u64) -> Look {
-    look_sized(root, free, storage::total(root))
+    look_for(root, free, storage::total(root), None)
 }
 
-/// `look` for a drive of `total` bytes (the selftest's folders stand in for both sizes).
-pub fn look_sized(root: &Path, free: u64, total: u64) -> Look {
-    let big = is_big(total);
+/// `look` for a drive of `total` bytes (the selftest's folders stand in for both sizes) and a model, if known.
+pub fn look_for(root: &Path, free: u64, total: u64, kit: Option<Kit>) -> Look {
+    let big = giac(root, total, kit);
     let on_drive = fs::read(root.join("mpm.bin")).ok();
     let menu = payload::menu_kind(on_drive.as_deref());
     let menu_is = ["menu-876.bin", "menu-875.bin"]

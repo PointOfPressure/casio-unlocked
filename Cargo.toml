@@ -24,6 +24,9 @@ hayro = "0.10"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+rusb = "0.9"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
@@ -61,3 +64,5 @@ blade-graphics = { path = "vendor/blade-graphics" }
 [features]
 # test only: CU_FAKE_DRIVE=/dev/loopN makes a loop device stand in for the calculator drive
 fake-drive = []
+# 15 MB storage for model 875 on 02.00. Off until it has been run on a real 875.
+storage-875 = []

@@ -73,6 +73,9 @@ patch cu/os-2.00-cu-875.bin os-0212/friends-0202/os-2.00-stock-875.bin os-2.00-s
 # The storage unlock (15 MB, 142 blocks with 119 of them files): the same jailbreak image, patched.
 python3 -I tools/make-storage-patch.py "$R/cu/os-2.20-cu-876.bin" "$R/cu/os-2.20-cu-876-storage.bin" 142 119
 patch cu/os-2.20-cu-876.bin cu/os-2.20-cu-876-storage.bin os-2.20-cu-876-storage.bin
+# The same for the 875 on 02.00, used only by builds with --features storage-875.
+python3 -I tools/make-storage-875.py "$R/cu/os-2.00-cu-875.bin" "$R/cu/os-2.00-cu-875-storage.bin"
+patch cu/os-2.00-cu-875.bin cu/os-2.00-cu-875-storage.bin os-2.00-cu-875-storage.bin
 (cd payload && { sha256sum *.raw | sed 's/\.raw$//'; cat *.sum; } > SHA256SUMS \
     && { for f in *.raw; do echo "$(stat -c %s "$f")  ${f%.raw}"; done; cat *.size; } > SIZES && rm -f *.raw *.sum *.size)
 cgos_info
