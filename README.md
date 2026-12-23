@@ -81,6 +81,10 @@ flasher, `mpm.bin`, the `.g3a` apps and their data files) and run:
 tools/pack-payload.sh      # writes payload/*.zst, payload/SHA256SUMS, payload/SIZES, payload/CGOS.info
 ```
 
+How the images are made is public: the hook, the loader (`mpm.bin`) and `tools/make-os.py`, which patches a stock
+OS 02.00 / 02.20 image, are in [cu-loader](https://github.com/PointOfPressure/cu-loader) and rebuild 1.0.2's
+images byte for byte. `tools/make-storage-patch.py` here turns the 02.20 image into the 15 MB storage one.
+
 The app checks every file it unpacks against `payload/SHA256SUMS` and refuses on any mismatch, and its
 selftest checks each OS image's CASIO checksum, so a wrong file can't be written to a calculator.
 
@@ -139,7 +143,7 @@ reproduces each part.
 - `src/selftest.rs`: every job against the mock calculator, plus the OS images' CASIO checksums.
 - `src/ui.rs`: the window. `src/log.rs`: `casio-unlocked.log`.
 - `tools/`: `make-dist.sh` (both builds and selftests), `pack-payload.sh`, `stub-payload.sh`, `mkpatch.py` (the
-  stock-OS patch), `release.sh`, `export-public.sh` (how this repo is made from the private tree).
+  stock-OS patch), `make-storage-patch.py` (the 15 MB storage unlock), `release.sh`, `export-public.sh` (how this repo is made from the private tree).
 
 ## Contributing
 
