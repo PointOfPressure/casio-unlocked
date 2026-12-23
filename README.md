@@ -16,6 +16,11 @@ Linux x86_64 and macOS (the tested build is macOS x86_64), with a [GPUI](https:/
   `--features storage-875` do the same for a model 875 on 02.00. Other models and versions get the normal
   jailbreak. Tick **Legacy storage (4.7 MB)** to keep the storage as it was.
 - **Restore stock OS**: writes CASIO's unmodified OS back. Files on the calculator stay.
+- **Erase and restore** (Mac, model 875 on 02.00 only): for a calculator that starts but says File System ERROR, from
+  OS Update mode. Erases every file, then writes CASIO's 02.00 (`src/recover.rs`). It asks for ERASE to be typed.
+  The same steps worked on one real 875 on 22 December 2026, in a separate tool; as part of this app they have only
+  run on the selftest's mock calculator. It can't restore a calculator on its OS ERROR screen. Steps, checks and
+  limits: `docs/ERASE-AND-RESTORE-875.md`.
 - **Add apps**: copies games and apps to a calculator that's already jailbroken, without writing the OS.
 - **My files**: in the Apps step (and in Add apps), drop notes (.txt, .md), formula sheets (.md), tables (.csv),
   pictures (.png, .jpg) and PDFs on the window. The app converts them on the computer into the form CG100+'s
@@ -28,7 +33,8 @@ If a flash stops before anything is written (on Windows usually error 55, a calc
 the app waits and tries again by itself, up to 3 more times. It never retries once the write has started.
 
 **Supported:** model 876 on any OS version, and model 875 on 02.00.0202 or 02.00.2202. Other models and versions
-are refused before anything is written. Apps are off on model 875 until they've been tested on one.
+are refused before anything is written. Model 875 is offered CG100+ only, until the other apps
+have been tested on one.
 
 ## Questions
 
@@ -83,7 +89,8 @@ tools/pack-payload.sh      # writes payload/*.zst, payload/SHA256SUMS, payload/S
 
 How the images are made is public: the hook, the loader (`mpm.bin`) and `tools/make-os.py`, which patches a stock
 OS 02.00 / 02.20 image, are in [cu-loader](https://github.com/PointOfPressure/cu-loader) and rebuild 1.0.2's
-images byte for byte. `tools/make-storage-patch.py` here turns the 02.20 image into the 15 MB storage one.
+images byte for byte. `tools/make-storage-patch.py` here turns the 02.20 image into the 15 MB storage one,
+and `tools/make-storage-875.py` does the same for the 875's 02.00.
 
 The app checks every file it unpacks against `payload/SHA256SUMS` and refuses on any mismatch, and its
 selftest checks each OS image's CASIO checksum, so a wrong file can't be written to a calculator.
@@ -104,11 +111,14 @@ tools/make-dist.sh                                      # both builds, both self
 ```
 
 On macOS, build with the same `cargo build --release --features storage-875` command. The macOS binary uses
-`rusb`; it needs no kernel driver and no root rights. The update check is off by default in local builds if
+`rusb` and needs no kernel driver, but writing an OS needs root: press Get permission in the app, or start it with
+`sudo`. The update check is off by default in local builds if
 `CU_NO_UPDATE=1` is set.
 
-The `storage-875` feature adds the 875's 15 MB image and lets an 875 with no OS be repaired. It has passed
-the offline mock selftest but has not been run on a real 875; say so in any PR or bug report.
+The `storage-875` feature adds the 875's 15 MB image and lets an 875 with no OS be repaired. An
+earlier build of that image has run on a real 875. The current one, where the calculator's own Initialize All
+erases all 142 storage blocks instead of 61, has only run in an emulator, and the
+876's image with the same fix has only been checked by the selftest; say so in any PR or bug report. Details: `docs/ERASE-AND-RESTORE-875.md`.
 
 `vendor/gpui` is gpui 0.2.2 with two changes: its Windows shaders are compiled at run time (D3DCompile), so the
 exe builds without fxc.exe, and on Linux its renderer makes a new window surface when the old one is lost.

@@ -131,6 +131,55 @@ fn flash_retrying(job: Job, send: &mut dyn FnMut(Msg)) {
     }
 }
 
+/// Can this process write to a calculator in OS Update mode? macOS refuses the USB claim unless it's root
+/// (log, 22 Dec: "claim: Access denied" on every try). Linux asks for the password itself when it writes.
+pub fn can_write() -> bool {
+    #[cfg(target_os = "macos")]
+    return unsafe { libc::geteuid() } == 0;
+    #[cfg(not(target_os = "macos"))]
+    return true;
+}
+
+/// The shell line that starts `exe` in the background and fails unless it's still running 2 s later.
+/// HOME and USER stay the person's own, so backups go to their Documents.
+#[cfg(unix)]
+pub fn reopen_line(exe: &str, home: &str, user: &str) -> String {
+    let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    format!("HOME={} USER={} {} </dev/null >/dev/null 2>&1 & p=$!; sleep 2; kill -0 $p", q(home), q(user), q(exe))
+}
+
+/// Opens this app again as root through the Mac's own password prompt; the app never sees the password.
+/// Ok once the new one runs.
+pub fn reopen_as_admin() -> mpsc::Receiver<Result<(), String>> {
+    let (tx, rx) = mpsc::channel();
+    #[cfg(not(target_os = "macos"))]
+    let _ = tx.send(Err("only needed on a Mac".into()));
+    #[cfg(target_os = "macos")]
+    std::thread::spawn(move || {
+        let run = || -> Result<(), String> {
+            let exe = std::env::current_exe().map_err(|e| format!("can't find this app's own file: {e}"))?;
+            let var = |k: &str| std::env::var(k).unwrap_or_default();
+            let o = std::process::Command::new("/usr/bin/osascript")
+                .args(["-e", "on run argv"])
+                .args(["-e", "do shell script (item 1 of argv) with prompt \"Casio Unlocked needs permission to write to the calculator.\" with administrator privileges"])
+                .args(["-e", "end run", "--"])
+                .arg(reopen_line(&exe.to_string_lossy(), &var("HOME"), &var("USER")))
+                .output()
+                .map_err(|e| format!("the password prompt didn't open ({e})"))?;
+            let err = String::from_utf8_lossy(&o.stderr);
+            if o.status.success() {
+                Ok(())
+            } else if err.contains("-128") {
+                Err("the password prompt was cancelled".into())
+            } else {
+                Err(format!("the app didn't start with permission ({})", err.trim()))
+            }
+        };
+        let _ = tx.send(run());
+    });
+    rx
+}
+
 /// Starts the flash. Messages arrive on the receiver; the last one is Done or Failed.
 pub fn start_flash(job: Job) -> mpsc::Receiver<Msg> {
     let (tx, rx) = mpsc::channel();
@@ -143,10 +192,51 @@ pub fn start_flash(job: Job) -> mpsc::Receiver<Msg> {
     #[cfg(target_os = "linux")]
     std::thread::spawn(move || linux_helper(&job.arg(), tx));
     #[cfg(target_os = "macos")]
-    std::thread::spawn(move || flash_retrying(job, &mut |m| {
-        let _ = tx.send(m);
-    }));
+    std::thread::spawn(move || {
+        let _guard = Uninterrupted::start();
+        flash_retrying(job, &mut |m| {
+            let _ = tx.send(m);
+        })
+    });
     rx
+}
+
+/// While a write runs on a Mac: the Mac stays awake, and Ctrl-C in, or closing, the Terminal window the app was
+/// started from doesn't end it halfway. Every wait in the write has a time limit, so it still ends by itself.
+#[cfg(target_os = "macos")]
+struct Uninterrupted {
+    awake: Option<std::process::Child>,
+    was: Vec<(i32, libc::sighandler_t)>,
+}
+
+#[cfg(target_os = "macos")]
+impl Uninterrupted {
+    fn start() -> Uninterrupted {
+        use std::os::unix::process::CommandExt;
+        let pid = std::process::id().to_string();
+        // Its own process group, so a Ctrl-C meant for the app doesn't end it.
+        let awake = std::process::Command::new("/usr/bin/caffeinate").args(["-i", "-s", "-w", &pid]).process_group(0).spawn();
+        if let Err(e) = &awake {
+            log::line(&format!("couldn't keep the Mac awake: {e}"));
+        }
+        let was = [libc::SIGINT, libc::SIGHUP, libc::SIGTERM, libc::SIGQUIT, libc::SIGTSTP]
+            .map(|s| (s, unsafe { libc::signal(s, libc::SIG_IGN) }))
+            .to_vec();
+        Uninterrupted { awake: awake.ok(), was }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Uninterrupted {
+    fn drop(&mut self) {
+        for &(s, h) in &self.was {
+            unsafe { libc::signal(s, h) };
+        }
+        if let Some(c) = &mut self.awake {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
 }
 
 /// What the OS ERROR rescue (proto::unstick) says when it got through: not a result of a flash.
@@ -409,6 +499,7 @@ pub fn cli(stage: Stage, mut job: Job) -> i32 {
             }
             Action::Jailbreak => println!("would {} with {} ({files}) and copy {}; nothing written", action.tag(), k.image(), k.menu_bin()),
             Action::Restore => println!("would {} with {} ({files}); nothing written", action.tag(), k.image_for(action).unwrap_or("?")),
+            Action::Recover875 => println!("would ERASE EVERY FILE, then write {}; nothing written", k.image_for(action).unwrap_or("?")),
         }
         Ok(w)
     };

@@ -167,6 +167,9 @@ pub fn prepare(
     boot: &[u8],
     ev: &mut dyn FnMut(Event),
 ) -> proto::R<(Kit, Write)> {
+    if job.action == Action::Recover875 {
+        return Ok((Kit::M875, crate::recover::prepare(tr, ver, boot, ev)?));
+    }
     let found = if ask { layout::probe(tr, boot)? } else { Found::Unknown };
     let k = payload::pick(&boot[proto::ID_IN_BOOT..], ver, matches!(found, Found::NoOs(_))).map_err(Fail::Refused)?;
     // No version: the calc skipped device info (the flasher was running already) or has no OS any more.

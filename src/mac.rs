@@ -1,7 +1,12 @@
 //! macOS USB transport: detect Casio devices via ioreg/system_profiler and
-//! provide a transport for the OS Update protocol (C0/C1/C2) via rusb.
+//! provide a transport for the OS Update protocol via rusb.
+//!
+//! During one write the calculator shows up two ways (seen on a real 875, 22 Dec 2026):
+//! - 07cf:6101 "CESG502", vendor class: OS Update mode, before the flasher runs. Packets go straight over bulk.
+//! - 07cf:6102 "CASIO MassStorage Device": the running flasher (and the OS ERROR screen). Packets are wrapped in
+//!   CASIO's own SCSI commands: C0 status, C1 read, C2 write.
 
-use crate::proto::{Fail, R, Transport, CHUNK};
+use crate::proto::{BACK_WITHIN, Fail, R, Transport, CHUNK};
 use std::process::Command;
 use std::time::{Duration, Instant};
 use std::thread::sleep;
@@ -194,18 +199,21 @@ mod imp {
         tag: u32,
         bus: u8,
         addr: u8,
+        /// Vendor class (07cf:6101): packets straight over bulk, no SCSI wrapping.
+        bulk: bool,
+        /// Bytes that came with an earlier bulk read.
+        pending: Vec<u8>,
+        back_within: Duration,
     }
 
     impl MacTransport {
         pub fn open() -> R<Self> {
-            let pids = casio_products();
-            if pids.is_empty() {
-                return Err(Fail::Gone("no CASIO device (07cf) on USB".into()));
-            }
-            let pid_str = &pids[0];
-            let pid = u16::from_str_radix(pid_str, 16).unwrap_or(0);
-            if pid != PID_6101 && pid != PID_6102 {
-                return Err(Fail::Refused(format!("calc is 07cf:{pid_str}, not in OS Update mode (07cf:6102)")));
+            // Ask libusb, not system_profiler: that one can be seconds behind right after a reconnect.
+            if update_identity().is_none() {
+                return Err(match casio_products().first() {
+                    Some(p) => Fail::Refused(format!("calc is 07cf:{p}, not in OS Update mode (07cf:6101/6102)")),
+                    None => Fail::Gone("no CASIO device (07cf) on USB".into()),
+                });
             }
             // Try rusb
             let ctx = Context::new().map_err(|e| Fail::Gone(format!("rusb context: {e}")))?;
@@ -214,6 +222,7 @@ mod imp {
             let mut ep_out = 0x02;
             let mut bus = 0;
             let mut addr = 0;
+            let mut bulk = false;
             for device in ctx.devices().map_err(|e| Fail::Gone(format!("rusb devices: {e}")))?.iter() {
                 let desc = device.device_descriptor().map_err(|e| Fail::Gone(format!("desc: {e}")))?;
                 if desc.vendor_id() != VID { continue; }
@@ -226,6 +235,9 @@ mod imp {
                 if let Ok(cfg) = device.active_config_descriptor() {
                     for iface in cfg.interfaces() {
                         for d in iface.descriptors() {
+                            if d.interface_number() == 0 && d.class_code() == 0xFF {
+                                bulk = true;
+                            }
                             for ep in d.endpoint_descriptors() {
                                 if ep.transfer_type() == TransferType::Bulk {
                                     match ep.direction() {
@@ -237,14 +249,19 @@ mod imp {
                         }
                     }
                 }
+                // An open add-in made with gint is 07cf:6102 with a vendor interface: not CASIO's flasher.
+                if bulk && p == PID_6102 {
+                    return Err(Fail::Refused("07cf:6102 with a vendor interface: an add-in is open, not OS Update mode".into()));
+                }
                 h.claim_interface(0).map_err(|e| Fail::Gone(format!("claim: {e}")))?;
+                crate::log::line(&format!("USB: 07cf:{p:04x}, {} (in {ep_in:02x}, out {ep_out:02x})", if bulk { "plain bulk" } else { "SCSI" }));
                 handle = Some(h);
                 bus = device.bus_number();
                 addr = device.address();
                 break;
             }
             let handle = handle.ok_or_else(|| Fail::Gone("found 07cf:6102 via ioreg but could not open via rusb; is another driver holding it? try sudo".into()))?;
-            Ok(MacTransport { handle: Some(handle), ep_in, ep_out, tag: 1, bus, addr })
+            Ok(MacTransport { handle: Some(handle), ep_in, ep_out, tag: 1, bus, addr, bulk, pending: vec![], back_within: BACK_WITHIN })
         }
 
         fn bot(&mut self, cdb: &[u8; 16], dir: u8, data_len: u32, data: &mut [u8]) -> R<()> {
@@ -304,6 +321,16 @@ mod imp {
 
     impl Transport for MacTransport {
         fn write(&mut self, data: &[u8]) -> R<()> {
+            if self.bulk {
+                let h = self.handle.as_mut().ok_or_else(|| Fail::Gone("device closed".into()))?;
+                for c in data.chunks(CHUNK) {
+                    let n = h.write_bulk(self.ep_out, c, Duration::from_secs(10)).map_err(|e| Fail::Gone(format!("bulk OUT: {e}")))?;
+                    if n != c.len() {
+                        return Err(Fail::Gone(format!("bulk OUT short {n} != {}", c.len())));
+                    }
+                }
+                return Ok(());
+            }
             let mut pos = 0;
             while pos < data.len() {
                 let n = CHUNK.min(data.len() - pos);
@@ -322,6 +349,23 @@ mod imp {
             Ok(())
         }
         fn read(&mut self, n: usize, timeout: Duration) -> R<Vec<u8>> {
+            if self.bulk {
+                let t0 = Instant::now();
+                while self.pending.len() < n {
+                    let h = self.handle.as_mut().ok_or_else(|| Fail::Gone("device closed".into()))?;
+                    let mut buf = vec![0u8; CHUNK + 512];
+                    match h.read_bulk(self.ep_in, &mut buf, Duration::from_millis(250)) {
+                        Ok(k) => self.pending.extend_from_slice(&buf[..k]),
+                        Err(rusb::Error::Timeout) => {}
+                        Err(e) => return Err(Fail::Gone(format!("bulk IN: {e}"))),
+                    }
+                    let got = self.pending.len();
+                    if got < n && t0.elapsed() > timeout {
+                        return Err(Fail::Proto(format!("timeout: wanted {n} bytes, got {got} ({:?})", crate::proto::show(&self.pending[..got.min(16)]))));
+                    }
+                }
+                return Ok(self.pending.drain(..n).collect());
+            }
             let mut out = Vec::with_capacity(n);
             let t0 = Instant::now();
             while out.len() < n {
@@ -355,15 +399,18 @@ mod imp {
                 {
                     break;
                 }
-                if t0.elapsed() > Duration::from_secs(120) {
-                    return Err(Fail::Gone("calc did not come back on USB within 120 s".into()));
+                if t0.elapsed() > self.back_within {
+                    return Err(Fail::Gone(format!("calc did not come back on USB within {} s", self.back_within.as_secs())));
                 }
                 sleep(Duration::from_millis(50));
             }
             sleep(Duration::from_secs(1));
-            let new = MacTransport::open()?;
-            *self = new;
+            let back_within = self.back_within;
+            *self = MacTransport { back_within, ..MacTransport::open()? };
             Ok(())
+        }
+        fn set_back_within(&mut self, d: Duration) {
+            self.back_within = d;
         }
     }
 }
