@@ -28,6 +28,12 @@ pub fn run(capture: Option<&str>, dump_dir: Option<&str>) -> i32 {
         ok &= cond;
         println!("{:<56} {} {}", name, if cond { "ok" } else { "FAIL" }, detail);
     };
+    // While working on them; the whole test never says "PART".
+    if dump_dir.is_none() && std::env::args().any(|a| a == "--only-notes") {
+        notes_checks(&mut check);
+        println!("SELFTEST PART {}", if ok { "PASSED" } else { "FAILED" });
+        return !ok as i32;
+    }
 
     for (va, text) in [
         (0x18u8, "00070"),
@@ -272,11 +278,21 @@ pub fn run(capture: Option<&str>, dump_dir: Option<&str>) -> i32 {
     }
     check("restore: no unproven image is offered", Kit::ALL.iter().all(|k| k.image_for(Action::Restore).is_ok_and(|n| n.contains("stock"))), String::new());
 
-    storage_checks(&mut check);
+    for k in Kit::ALL {
+        if k.storage_image().is_some() {
+            storage_checks(k, &mut |name: &str, cond: bool, detail: String| check(&format!("{}: {name}", k.tag()), cond, detail));
+        }
+    }
+    storage_fallback_checks(&mut check);
+    // (it takes nothing but CASIO's own files, by their SHA-256: made-up ones are refused)
+    for k in Kit::ALL.into_iter().filter(|k| k.model() == "875" && !payload::STANDIN) {
+        recover_checks(k, &mut |name: &str, cond: bool, detail: String| check(&format!("{}: {name}", k.tag()), cond, detail));
+    }
     safety_checks(&mut check);
     files_checks(&mut check);
     calclog_checks(&mut check);
     apps_checks(&mut check);
+    notes_checks(&mut check);
     usb_checks(&mut check);
     time_checks(&mut check);
     cgplus_checks(&mut check);
@@ -313,24 +329,62 @@ pub fn run(capture: Option<&str>, dump_dir: Option<&str>) -> i32 {
     if ok { 0 } else { 1 }
 }
 
+/// How many 128 KiB blocks the OS's "erase all storage" routine at `at` erases. None if it isn't that routine: every
+/// byte but the two instructions that make the count is compared, by hash.
+fn erase_blocks(img: &[u8], at: usize) -> Option<u32> {
+    const LEN: usize = 134;
+    /// The routine's SHA-256 with those two instructions zeroed.
+    const SHA: &str = "9943ffc8cd78c2c38ff2eead322c8734778debb7bbcbf0102c56795a1c7de3be";
+    let mut code = img.get(at..at + LEN)?.to_vec();
+    let mut take = |i: usize| u16::from_be_bytes([std::mem::take(&mut code[i]), std::mem::take(&mut code[i + 1])]);
+    let (first, second) = (take(0x1A), take(0x26));
+    if payload::sha256_hex(&code) != SHA {
+        return None;
+    }
+    // mov #n,r10 puts a signed byte in r10; shll r10 doubles it.
+    let mov = |w: u16| (w >> 8 == 0xEA && w & 0x80 == 0).then_some(u32::from(w & 0xFF));
+    match (first, second) {
+        (0x0009, w) => mov(w),
+        (w, 0x4A00) => mov(w).map(|n| 2 * n),
+        _ => None,
+    }
+}
+
+/// How many blocks the storage config gives the storage: mov #n,r1, doubled by a shll r1 in the 15 MB image.
+fn config_blocks(img: &[u8], cfg: usize) -> Option<u32> {
+    let c = img.get(cfg..cfg + 10)?;
+    (c[0] == 0xE1 && c[1] < 0x80).then(|| u32::from(c[1]) << u32::from(c[8..10] == [0x41, 0x00]))
+}
+
+/// The 875's 15 MB 02.20 that ran on a real one (29 Dec 2026, with the add-in menu of 2.0.4): SHA-256 from OS_START on.
+const TESTED_875_220: &str = "301a68c9f3399d854c0f51bd30340c9134d2ae2f4e949c2a42aab805f482efaa";
+
 /// The storage unlock's OS writes on mock calcs with the whole 32 MB of flash: what's asked, what's blanked,
 /// in which order, and everything that has to stop before the first erase.
-fn storage_checks(check: &mut dyn FnMut(&str, bool, String)) {
+fn storage_checks(kit: Kit, check: &mut dyn FnMut(&str, bool, String)) {
     use crate::layout::{self, BIG_BYTES, Data, Found, Known, Layout, STOCK_BYTES};
 
-    const ID: &[u8; 6] = b"876\0\0\xAA";
+    let id = if kit.is_875() { b"875\0\0U" } else { b"876\0\0\xAA" };
     const FLASH: usize = 0x200_0000;
     let user = (USER_ADDR - 0xA000_0000) as usize;
-    let big_name = Kit::M876.storage_image().unwrap();
-    let (jb, stock, big) = (payload::get(Kit::M876.image()).unwrap(), payload::get(Kit::M876.stock_image().unwrap()).unwrap(), payload::get(big_name).unwrap());
+    let big_name = kit.storage_image().unwrap();
+    let (jb, stock, big) = (payload::get(kit.image()).unwrap(), payload::get(kit.stock_image().unwrap()).unwrap(), payload::get(big_name).unwrap());
 
     // --- the image
     let (want, got) = os_checksum(&big);
     check(&format!("{big_name}: OS checksum {got:08X}"), want == got, String::new());
     let diff: Vec<usize> = (0..OS_END).filter(|&i| jb[i] != big[i]).collect();
-    check("storage: image is our jailbreak + the storage patch", diff.len() == 67 + diff.iter().filter(|i| (0xB5FFF8..0xB5FFFC).contains(*i)).count(), format!("{} bytes", diff.len()));
-    check("storage: config bytes: jailbreak and CASIO stock, storage image big", layout::config_of(&jb) == Some(Layout::Stock) && layout::config_of(&stock) == Some(Layout::Stock) && layout::config_of(&big) == Some(Layout::Big), String::new());
-    check("storage: only model 876 has the image", Kit::ALL.iter().all(|k| k.storage_image().is_none() == k.is_875()), String::new());
+    check("storage: image is our jailbreak + the storage patch", diff.len() == 71 + diff.iter().filter(|i| (0xB5FFF8..0xB5FFFC).contains(*i)).count(), format!("{} bytes", diff.len()));
+    // The OS's own "erase all storage" (Initialize All) must cover the storage its config gives it: 61 blocks in
+    // CASIO's layout, 142 in the 15 MB one. With 61 in the 15 MB image, 81 blocks keep old data and the storage
+    // takes no files. The rest of the routine is CASIO's, so made-up images (tools/stub-payload.py) don't have it.
+    for (what, img, want) in [("jailbreak", &jb, 61), ("CASIO's OS", &stock, 61), ("15 MB image", &big, 142)] {
+        let (got, conf) = (erase_blocks(img, 0x1F_62C6), config_blocks(img, 0x3A_EF02));
+        check(&format!("storage: {what}: Initialize All erases all {want} blocks"), (got == Some(want) || payload::STANDIN) && conf == Some(want), format!("erases {got:?}, config {conf:?}"));
+    }
+    check("storage: config bytes: jailbreak and CASIO stock, storage image expanded",
+          layout::config_of(&jb) == Some(Layout::Stock) && layout::config_of(&stock) == Some(Layout::Stock)
+              && layout::config_of(&big) == Some(Layout::Big), String::new());
 
     // --- the layout from the drive's size
     let sizes = [(STOCK_BYTES, Layout::Stock), (BIG_BYTES, Layout::Big), (13_123_584, Layout::Other), (14_131_200, Layout::Other), (8_800_000, Layout::Other), (4_766_208, Layout::Stock), (16_100_000, Layout::Other), (0, Layout::Other)];
@@ -342,7 +396,7 @@ fn storage_checks(check: &mut dyn FnMut(&str, bool, String)) {
         f[..OS_END].copy_from_slice(&os[..OS_END]);
         f[..OS_START].fill(0xFF);
         f[..BOOT_READ].fill(0x5A);
-        f[ID_IN_BOOT..ID_IN_BOOT + 6].copy_from_slice(ID);
+        f[ID_IN_BOOT..ID_IN_BOOT + 6].copy_from_slice(id);
         match data {
             Some(Data::Stock) => f[user + 0x1234..user + 0x9_0000].fill(0x11),
             Some(Data::Big) => {
@@ -380,7 +434,7 @@ fn storage_checks(check: &mut dyn FnMut(&str, bool, String)) {
     ] {
         let mut m = calc(from, v220, Some(data));
         let msgs = go(&mut m, j, true);
-        check(&format!("storage: {what}: done"), msgs.last() == Some(&Msg::Done(j.action, Kit::M876)), format!("{:?}", msgs.last()));
+        check(&format!("storage: {what}: done"), msgs.last() == Some(&Msg::Done(j.action, kit)), format!("{:?}", msgs.last()));
         check(&format!("storage: {what}: storage blanked, then the OS, one session"), m.regions == [WIPE, OS] && term(&m) == 1 && m.writes.last() == Some(&term_ok()), format!("{:X?}", m.regions));
         check(&format!("storage: {what}: flash: OS exact, storage all FF, bootcode kept"), os_is(&m, to) && wiped(&m) && m.flash[..BOOT_READ] == calc(from, v220, None).flash[..BOOT_READ], String::new());
         let at = |k: &Msg| msgs.iter().position(|x| x == k);
@@ -402,6 +456,57 @@ fn storage_checks(check: &mut dyn FnMut(&str, bool, String)) {
         check("storage: wipe packets: 57 01380000 A0C80000, 4992 x 4 KiB of FF, 58 + sum",
               cmd(&m.writes[i]) == b"01380000A0C80000" && packs && cmd(&m.writes[i + n + 1]).starts_with(sum.as_bytes()), sum);
         check("storage: next is the OS: 57 00B40000 A0020000", cmd(&m.writes[i + n + 2]) == b"00B40000A0020000", String::new());
+    }
+
+    // --- an earlier 13 MB test layout is not the 15 MB one: writing over it without blanking is what broke an 875
+    if kit != Kit::M876 {
+        // From OS_START on: what comes before it is an 876's, and never written.
+        let got = payload::sha256_hex(&big[OS_START..]);
+        check("storage: the 875 image is the one that was tested, with the erase fix", got == TESTED_875_220 || payload::STANDIN, got);
+        // The 875's 02.20 is the 876's: nothing but the model marker and the checksum differs in the OS.
+        let k6 = Kit::M876;
+        for (what, a, b) in [("jailbreak", &jb, k6.image()), ("CASIO's OS", &stock, k6.stock_image().unwrap()), ("15 MB image", &big, k6.storage_image().unwrap())] {
+            let b = payload::get(b).unwrap();
+            let off: Vec<usize> = (OS_START..OS_END).filter(|&i| a[i] != b[i] && !(0xB5_FE80..0xB5_FE86).contains(&i) && !(0xB5_FFF8..0xB5_FFFC).contains(&i)).collect();
+            check(&format!("storage: {what}: the 876's 02.20 but for the model marker"), off.is_empty(), format!("{} other bytes", off.len()));
+        }
+        let cg = payload::get("CGOS.g3a").unwrap();
+        let part = &cg[cg.len() / 2..cg.len() / 2 + 256];
+        check("storage: no CG100+ inside the 875 image, the flash after our loader hook is as in the jailbreak", !big.windows(256).any(|w| w == part) && big[0xB0_0400..0xB2_0000] == jb[0xB0_0400..0xB2_0000], String::new());
+        let mut b13 = big.clone();
+        b13[0x3A_EF02..0x3A_EF0C].copy_from_slice(&[0xE1, 0x3F, 0xE2, 0x68, 0x55, 0x43, 0x15, 0x72, 0x41, 0x00]);
+        check("storage: 13 MB config read as another layout", layout::config_of(&b13).is_none(), String::new());
+        for (what, a, st, to) in [("15 MB", jail, true, &big), ("4.7 MB", jail, false, &jb), ("CASIO's OS", rest, false, &stock)] {
+            let mut m = calc(&b13, v220, Some(Data::Big));
+            let before = m.flash.clone();
+            let msgs = go(&mut m, job(a, st, None, false), true);
+            check(&format!("storage: 13 MB -> {what}, files not saved: asks for them, nothing written"), matches!(msgs.last(), Some(Msg::Failed(Why::NeedFiles, _))) && m.flash == before && wrs(&m) == 0, format!("{:?}", msgs.last()));
+            let mut m = calc(&b13, v220, Some(Data::Big));
+            let msgs = go(&mut m, job(a, st, Some(Layout::Other), true), true);
+            check(&format!("storage: 13 MB -> {what}: whole storage blanked, then the OS"), matches!(msgs.last(), Some(Msg::Done(..))) && m.regions == [WIPE, OS] && wiped(&m) && os_is(&m, to), format!("{:?}", msgs.last()));
+        }
+        for (what, from, j, to) in [("13 -> 15 MB", &b13, job(jail, true, Some(Layout::Other), true), &big), ("15 -> 4.7 MB", &big, job(jail, false, Some(Layout::Big), true), &jb), ("15 MB -> CASIO's OS", &big, job(rest, false, Some(Layout::Big), true), &stock)] {
+            for at in [1, 1500, USER_LEN / CHUNK - 1] {
+                let mut m = calc(from, v220, Some(Data::Big));
+                (m.unplug_after, m.unplug_in) = (Some(at), USER_ADDR);
+                let cut = go(&mut m, j, true);
+                let kept = os_is(&m, from) && !m.regions.contains(&OS);
+                let mut m = MockCalc::new(m.flash, v220, &[1]);
+                let msgs = go(&mut m, j, true);
+                check(&format!("storage: {what}, cut at packet {at} of the blanking: old OS whole; again: blanked, then the OS"), matches!(cut.last(), Some(Msg::Failed(Why::WipeCut, _))) && kept && m.regions == [WIPE, OS] && wiped(&m) && os_is(&m, to) && matches!(msgs.last(), Some(Msg::Done(..))), format!("{:?} {:?}", cut.last(), msgs.last()));
+            }
+            for at in [29, 1440, 2850] {
+                let mut m = calc(from, v220, Some(Data::Big));
+                m.unplug_after = Some(at);
+                let cut = go(&mut m, j, true);
+                let blank = wiped(&m);
+                let mut m = MockCalc::new(m.flash, v220, &[1]);
+                m.flasher_running = true;
+                let again = Job { known: Known { seen: Some(j.want()), saved: true }, ..j };
+                let msgs = go(&mut m, again, true);
+                check(&format!("storage: {what}, cut at packet {at} of the OS: storage already blank; again: finished"), matches!(cut.last(), Some(Msg::Failed(Why::CutOff, _))) && blank && wiped(&m) && os_is(&m, to) && matches!(msgs.last(), Some(Msg::Done(..))), format!("{:?} {:?}", cut.last(), msgs.last()));
+            }
+        }
     }
 
     // --- nothing is blanked where the layout stays
@@ -443,7 +548,7 @@ fn storage_checks(check: &mut dyn FnMut(&str, bool, String)) {
         m.blind_58 = Some(ans);
         m
     };
-    let cases: Vec<(&str, MockCalc, Job, bool, Why)> = vec![
+    let mut cases: Vec<(&str, MockCalc, Job, bool, Why)> = vec![
         ("storage unlock, files not saved", calc(&jb, v220, Some(Data::Stock)), job(jail, true, Some(Layout::Stock), false), true, Why::NeedFiles),
         ("plain jailbreak on 15 MB, files not saved", calc(&big, v220, Some(Data::Big)), job(jail, false, None, false), true, Why::NeedFiles),
         ("restore on 15 MB, files not saved", calc(&big, v220, Some(Data::Big)), job(rest, false, None, false), true, Why::NeedFiles),
@@ -454,34 +559,27 @@ fn storage_checks(check: &mut dyn FnMut(&str, bool, String)) {
         ("flasher says no to everything, no drive seen", blind(&big, nak04()), job(jail, false, None, false), true, Why::NeedFiles),
         ("flasher not asked, no drive seen", calc(&big, v220, Some(Data::Big)), job(rest, false, None, false), false, Why::NeedFiles),
         ("no OS, files in the 15 MB layout, plain jailbreak", no_os(Some(Data::Big)), job(jail, false, None, false), true, Why::Refused),
-        ("no OS, files in the stock layout, storage unlock", no_os(Some(Data::Stock)), job(jail, true, None, false), true, Why::Refused),
     ];
+    let stock_cut = no_os(Some(Data::Stock));
+    // The 876 asks for Legacy storage to be ticked; an 875 may never have been meant to get 15 MB, so it gets what fits its files.
+    if kit == Kit::M876 {
+        cases.push(("no OS, files in the stock layout, storage unlock", stock_cut, job(jail, true, None, false), true, Why::Refused));
+    } else {
+        let mut m = stock_cut;
+        let before = m.flash.clone();
+        let msgs = go(&mut m, job(jail, true, None, false), true);
+        check("storage: no OS, files in the stock layout, storage unlock: the 4.7 MB OS, files untouched", msgs.last() == Some(&Msg::Done(jail, kit)) && m.regions == [OS] && user_is(&m, &before) && os_is(&m, &jb), format!("{:?}", msgs.last()));
+    }
     for (what, mut m, j, ask, want) in cases {
         let before = m.flash.clone();
         let msgs = go(&mut m, j, ask);
         check(&format!("storage: stops, nothing erased: {what}"), matches!(msgs.last(), Some(Msg::Failed(w, _)) if *w == want) && untouched(&m, &before), format!("{:?}", msgs.last()));
     }
-    // --- 1.0.0: the 15 MB storage is Jailbreak's default. A calculator that can't take it (anything but model 876
-    // on 02.20) gets the normal jailbreak: no error, its files untouched, and it says so in the log.
+    // --- 1.0.0: the 15 MB storage is Jailbreak's default. (What can't take it: storage_fallback_checks.)
     {
-        let said = |msgs: &[Msg], what: &str| msgs.iter().any(|x| matches!(x, Msg::Ev(Event::Status(s)) if s.starts_with("15 MB storage: not for") && s.contains(what)));
-        let mut m = calc(&jb, b"02.00.0202", Some(Data::Stock));
-        m.flash[ID_IN_BOOT..ID_IN_BOOT + 6].copy_from_slice(b"875\0\0U");
-        m.flash[VER_IN_IMAGE..][..10].copy_from_slice(b"02.00.0202");
-        let before = m.flash.clone();
-        let msgs = go(&mut m, job(jail, true, None, false), true);
-        let k875 = payload::get(Kit::M875.image()).unwrap();
-        check("storage default on an 875: the normal jailbreak, OS only, files untouched", msgs.last() == Some(&Msg::Done(jail, Kit::M875)) && m.regions == [OS] && user_is(&m, &before) && os_is(&m, &k875) && said(&msgs, "875"), format!("{:?}", msgs.last()));
-        let mut m = calc(&jb, b"02.00.0212", Some(Data::Stock));
-        m.flash[VER_IN_IMAGE..][..10].copy_from_slice(b"02.00.0212");
-        let before = m.flash.clone();
-        let msgs = go(&mut m, job(jail, true, None, false), true);
-        check("storage default on an 876 on 02.00: the normal jailbreak (02.20, 4.7 MB), files untouched", msgs.last() == Some(&Msg::Done(jail, Kit::M876)) && m.regions == [OS] && user_is(&m, &before) && os_is(&m, &jb) && said(&msgs, "off 02.20"), format!("{:?}", msgs.last()));
-        let msgs: Vec<String> = msgs.iter().map(|x| x.line()).collect();
-        check("storage default fallback: helper lines round trip", msgs.iter().all(|l| Msg::parse(l).is_some_and(|x| x.line() == *l)), String::new());
         let mut m = calc(&jb, v220, Some(Data::Stock));
         let msgs = go(&mut m, job(jail, true, None, false), true);
-        check("storage default on an 876 on 02.20 with files: asks for them first, nothing written", matches!(msgs.last(), Some(Msg::Failed(Why::NeedFiles, _))) && wrs(&m) == 0, format!("{:?}", msgs.last()));
+        check("storage default on a calc with files: asks for them first, nothing written", matches!(msgs.last(), Some(Msg::Failed(Why::NeedFiles, _))) && wrs(&m) == 0, format!("{:?}", msgs.last()));
         check("storage default: Legacy storage gives the plain job", job(jail, false, None, false).want() == Layout::Stock && job(jail, true, None, false).want() == Layout::Big, String::new());
     }
 
@@ -565,6 +663,120 @@ fn storage_checks(check: &mut dyn FnMut(&str, bool, String)) {
     }, format!("{} B", unstick_blob().len()));
 }
 
+/// Erase and restore (src/recover.rs) on a mock 875 with all 32 MB of flash: the order and the ranges of the
+/// writes, every check on its own, and what a pulled cable leaves behind.
+fn recover_checks(kit: Kit, check: &mut dyn FnMut(&str, bool, String)) {
+    const FLASH: usize = 0x200_0000;
+    let user = (USER_ADDR - 0xA000_0000) as usize;
+    let stock = crate::recover::whole(kit).unwrap();
+    check("recover: CASIO's start-up code for an 875 is the one on a real 875", payload::sha256_hex(&stock[..BOOT_READ]) == crate::recover::SHA_BOOT_875, payload::sha256_hex(&stock[..BOOT_READ]));
+    // After a cut in the OS, or with the flasher left running, no version is known: then 02.20 goes back.
+    let again_kit = crate::recover::kit(None);
+    let stock0 = payload::get(again_kit.stock_image().unwrap()).unwrap();
+    // CASIO's start-up code, a piece that differs per calculator, a jailbroken OS, and files in the wrong layout.
+    let mut base = vec![0xFFu8; FLASH];
+    base[..OS_START].copy_from_slice(&stock[..OS_START]);
+    for (i, b) in base[0x1F000..OS_START].iter_mut().enumerate() {
+        *b = (i as u8) ^ 0x5A;
+    }
+    base[OS_START..OS_END].copy_from_slice(&payload::get(kit.image()).unwrap()[OS_START..]);
+    base[OS_END + 0x1000..OS_END + 0x2000].fill(0x33);
+    for a in (user..FLASH).step_by(0x20000) {
+        base[a..a + 0x1234].fill(0x11);
+    }
+    let base = base;
+    let ver: &[u8] = if kit == Kit::M875 { b"02.00.2202" } else { b"02.20.0202" };
+    let run = |m: &mut MockCalc| {
+        let mut msgs = vec![];
+        job::flash(m, Job::plain(Action::Recover875), true, &mut |x| msgs.push(x));
+        msgs
+    };
+    // Every write command (01 57) sent: its address.
+    let erases = |m: &MockCalc| -> Vec<u32> {
+        m.writes
+            .iter()
+            .filter_map(|w| parse(w).ok())
+            .filter(|(t, st, _)| (*t, *st) == (0x01, 0x57))
+            .map(|(_, _, d)| u32::from_str_radix(std::str::from_utf8(&d.unwrap()[8..16]).unwrap(), 16).unwrap())
+            .collect()
+    };
+    let done = Msg::Done(Action::Recover875, kit);
+    let done0 = Msg::Done(Action::Recover875, again_kit);
+    // The whole flash as it has to end up. Its ID is the image's: the start-up code check covers it.
+    let mut want = base.clone();
+    want[OS_START..OS_END].copy_from_slice(&stock[OS_START..]);
+    want[ID_IN_IMAGE..ID_IN_IMAGE + 6].copy_from_slice(&base[ID_IN_BOOT..ID_IN_BOOT + 6]);
+    want[user..].fill(0xFF);
+    let mut want0 = want.clone();
+    want0[OS_START..ID_IN_IMAGE].copy_from_slice(&stock0[OS_START..ID_IN_IMAGE]);
+    want0[ID_IN_IMAGE + 6..OS_END].copy_from_slice(&stock0[ID_IN_IMAGE + 6..OS_END]);
+
+    let mut m = MockCalc::new(base.clone(), ver, &[1, 2000]);
+    let msgs = run(&mut m);
+    check("recover: 875 -> done", msgs.last() == Some(&done), format!("{:?}", msgs.last()));
+    check("recover: storage blanked and verified first, then the OS, nothing else", m.regions == [(USER_ADDR, USER_LEN), (FLASH_ADDR, OS_END - OS_START)] && erases(&m) == [USER_ADDR, FLASH_ADDR], String::new());
+    check("recover: whole 32 MB as expected, below 0x20000 and 0xB60000-0xC80000 untouched", m.flash == want, String::new());
+    // To compare with the packets of the tool that did it on a real 875.
+    println!("PACKETS recover-{} {} {}", kit.tag(), m.writes.len(), hexsum(&framed(&m.writes)));
+    check("recover: helper lines round trip", msgs.iter().all(|x| Msg::parse(&x.line()).as_ref() == Some(x)), String::new());
+    check("recover: job round trips", Job::from_arg(&Job::plain(Action::Recover875).arg()) == Some(Job::plain(Action::Recover875)), String::new());
+
+    // --- each check alone stops it before the first erase
+    let mut refused = |name: &str, mut m: MockCalc| {
+        let msgs = run(&mut m);
+        let ok = matches!(msgs.last(), Some(Msg::Failed(Why::Refused, s)) if s.contains("Nothing was written"));
+        check(&format!("recover: {name}: refused, nothing erased"), ok && erases(&m).is_empty() && m.writes.last() == Some(&term_err()), format!("{:?}", msgs.last()));
+    };
+    let with = |edit: &dyn Fn(&mut Vec<u8>)| {
+        let mut f = base.clone();
+        edit(&mut f);
+        MockCalc::new(f, ver, &[])
+    };
+    refused("model 876", with(&|f| f[ID_IN_BOOT..ID_IN_BOOT + 3].copy_from_slice(b"876")));
+    refused("one start-up byte differs", with(&|f| f[0x5000] ^= 0xFF));
+    refused("16 MB chip", with(&|f| f.copy_within(..FLASH / 2, FLASH / 2)));
+    refused("02.10", MockCalc::new(base.clone(), b"02.10.0202", &[]));
+    for (name, answer) in [("memory answers always yes", ack()), ("memory answers always no", nak04())] {
+        let mut m = with(&|_| {});
+        m.blind_58 = Some(answer);
+        refused(name, m);
+    }
+    {
+        let mut img = stock.clone();
+        img[0x30_0000] ^= 1;
+        let mut m = with(&|_| {});
+        let r = crate::recover::prepare_with(img, &mut m, std::str::from_utf8(ver).ok(), &base[..BOOT_READ], &mut |_| {});
+        check("recover: another OS image: refused before anything is sent", matches!(r, Err(Fail::Refused(_))) && m.writes.is_empty(), String::new());
+    }
+    {
+        let mut m = with(&|_| {});
+        m.os_error = true;
+        let msgs = run(&mut m);
+        check("recover: OS ERROR screen: stops, nothing erased", matches!(msgs.last(), Some(Msg::Failed(Why::OsError, _))) && erases(&m).is_empty(), String::new());
+    }
+
+    // --- the cable pulled, then another try with the flasher still running, as the app offers it
+    for (part, addr, n, why) in [
+        ("storage", USER_ADDR, 1, Why::WipeCut),
+        ("storage", USER_ADDR, 4940, Why::WipeCut),
+        ("OS", FLASH_ADDR, 1, Why::CutOff),
+        ("OS", FLASH_ADDR, 1440, Why::CutOff),
+        ("OS", FLASH_ADDR, 2879, Why::CutOff),
+    ] {
+        let mut m = with(&|_| {});
+        (m.unplug_after, m.unplug_in) = (Some(n), addr);
+        let msgs = run(&mut m);
+        let cut = matches!(msgs.last(), Some(Msg::Failed(w, _)) if *w == why);
+        // Cut off in the storage: the OS is still there. In the OS: it can't start half written.
+        let state = if addr == USER_ADDR { erases(&m) == [USER_ADDR] && m.flash[..user] == base[..user] } else { m.flash[OS_START..OS_START + 8] == [0xFF; 8] };
+        check(&format!("recover: pulled at {part} packet {n}: {why:?}"), cut && state && m.flash[..OS_START] == base[..OS_START], format!("{:?}", msgs.last()));
+        let mut again = MockCalc::new(m.flash, ver, &[]);
+        again.flasher_running = true;
+        let msgs = run(&mut again);
+        check(&format!("recover: pulled at {part} packet {n}: the next try finishes, no upload"), msgs.last() == Some(&done0) && again.upload.is_empty() && again.flash == want0, format!("{:?}", msgs.last()));
+    }
+}
+
 /// What keeps a write from leaving a calculator without an OS, and gets an OS back on one that has none.
 fn safety_checks(check: &mut dyn FnMut(&str, bool, String)) {
     use crate::hold;
@@ -601,7 +813,9 @@ fn safety_checks(check: &mut dyn FnMut(&str, bool, String)) {
         msgs
     };
     const OS: (u32, usize) = (FLASH_ADDR, OS_END - OS_START);
-    for (a, img) in [(Action::Jailbreak, Kit::M875.image()), (Action::Restore, Kit::M875.stock_image().unwrap())] {
+    // With no OS left, an 875 gets 02.20 (pick_silent_875).
+    let no_os_kit = Kit::M875Os220;
+    for (a, img) in [(Action::Jailbreak, no_os_kit.image()), (Action::Restore, no_os_kit.stock_image().unwrap())] {
         let img = payload::get(img).unwrap();
         // The write is cut off, the flasher still runs, and the same button is pressed again.
         let mut m = calc(b"02.00.0000");
@@ -610,16 +824,16 @@ fn safety_checks(check: &mut dyn FnMut(&str, bool, String)) {
         let first = go(&mut m, a, true);
         let mut m = MockCalc::new(m.flash, b"02.00.0202", &[1]);
         m.flasher_running = true;
-        let again = go(&mut m, a, true);
+        let again = go(&mut m, a, a == Action::Jailbreak); // 15 MB is what the app asks for unless told otherwise
         check(&format!("875: {} cut off, pressed again: gets its OS, files kept", a.tag()),
-              matches!(first.last(), Some(Msg::Failed(Why::CutOff, _))) && again.last() == Some(&Msg::Done(a, Kit::M875)) && m.regions == [OS]
+              matches!(first.last(), Some(Msg::Failed(Why::CutOff, _))) && again.last() == Some(&Msg::Done(a, no_os_kit)) && m.regions == [OS]
                   && m.flash[OS_START..ID_IN_IMAGE] == img[OS_START..ID_IN_IMAGE] && m.flash[user + 0x1234] == 0x11,
               format!("{:?} {:?}", first.last(), again.last()));
     }
     let mut m = calc(b"02.00.0000");
     let msgs = go(&mut m, Action::Jailbreak, true);
     check("875: a first try left the flasher running, 02.00.0000 in flash: goes on", msgs.last() == Some(&Msg::Done(Action::Jailbreak, Kit::M875)), format!("{:?}", msgs.last()));
-    let msgs = go(&mut calc_220(true), Action::Jailbreak, true);
+    let msgs = go(&mut calc_220(true), Action::Jailbreak, false);
     check("875: the same with 02.20.0000 in flash: goes on, with 02.20", msgs.last() == Some(&Msg::Done(Action::Jailbreak, Kit::M875Os220)), format!("{:?}", msgs.last()));
     for v in [b"02.10.0000", b"02.00.0010", b"02.92.0000"] {
         let mut m = calc(v);
@@ -632,22 +846,29 @@ fn safety_checks(check: &mut dyn FnMut(&str, bool, String)) {
     check("875: no version and a flasher that can't say: refused, nothing written", matches!(msgs.last(), Some(Msg::Failed(Why::Refused, _))) && !m.has_wr(), String::new());
 
     // --- Get CG100+ on an 875 (experimental since 26 Dec): the OS with the storage as it is, on 02.00 and on 02.20
-    let plus = |m: &mut MockCalc| {
+    let plus = |m: &mut MockCalc, storage: bool| {
         let mut msgs = vec![];
-        job::flash(m, Job { storage: true, plus: true, ..Job::plain(Action::Jailbreak) }, true, &mut |x| msgs.push(x));
+        job::flash(m, Job { storage, plus: true, ..Job::plain(Action::Jailbreak) }, true, &mut |x| msgs.push(x));
         msgs.pop()
     };
     let mut m = calc(b"02.00.0000");
     m.flasher_running = false;
-    let r = plus(&mut m);
+    let r = plus(&mut m, true);
     check("875: Get CG100+: its OS, the storage stays", r == Some(Msg::Done(Action::Jailbreak, Kit::M875)) && m.regions == [OS], format!("{r:?} {:?}", m.regions));
     let mut m = calc_220(false);
-    let r = plus(&mut m);
-    check("875 on 02.20: Get CG100+: 02.20, the storage stays 4.7 MB", r == Some(Msg::Done(Action::Jailbreak, Kit::M875Os220)) && m.regions == [OS], format!("{r:?} {:?}", m.regions));
+    let r = plus(&mut m, true);
+    check("875 on 02.20: Get CG100+: asks for the files first, for the 15 MB storage", matches!(r, Some(Msg::Failed(Why::NeedFiles, _))) && !m.has_wr(), format!("{r:?}"));
+    // CASIO's 02.10: 02.20 with the storage as it is first, as an 876. The next time it is on 02.20.
+    let mut m = MockCalc::new(calc(b"02.10.0000").flash, b"02.10.0202", &[1, 777]);
+    let r = plus(&mut m, true);
+    check("875 on 02.10: Get CG100+: 02.20, the storage stays 4.7 MB", r == Some(Msg::Done(Action::Jailbreak, Kit::M875Os220)) && m.regions == [OS], format!("{r:?} {:?}", m.regions));
+    let mut m = calc_220(false);
+    let r = plus(&mut m, false);
+    check("875 on 02.20: Get CG100+, Legacy storage: 02.20, the storage stays 4.7 MB", r == Some(Msg::Done(Action::Jailbreak, Kit::M875Os220)) && m.regions == [OS], format!("{r:?} {:?}", m.regions));
     let mut m = calc(b"02.00.0000");
     m.flash[OS_START..OS_START + 0x40_0000].fill(0xFF);
-    let r = plus(&mut m);
-    check("875: Get CG100+ with no OS on it: gets its OS all the same", r == Some(Msg::Done(Action::Jailbreak, Kit::M875)), format!("{r:?}"));
+    let r = plus(&mut m, true);
+    check("875: Get CG100+ with no OS on it: gets its OS all the same", r == Some(Msg::Done(Action::Jailbreak, no_os_kit)), format!("{r:?}"));
     let j = Job { storage: true, plus: true, ..Job::plain(Action::Jailbreak) };
     check("storage: helper argument carries \"for CG100+\"", j.arg() == "jailbreak+storage,plus" && Job::from_arg(&j.arg()) == Some(j), j.arg());
 
@@ -664,8 +885,13 @@ fn safety_checks(check: &mut dyn FnMut(&str, bool, String)) {
     let mut m = calc(b"02.00.0000");
     m.flash[OS_START..OS_START + 0x40_0000].fill(0xFF);
     m.flash[0x1F0_0000..0x1F1_0000].fill(0x22);
+    let before = m.flash.clone();
     let msgs = go(&mut m, Action::Jailbreak, false);
-    check("875: ... with no OS: gets an OS, storage not blanked", msgs.last() == Some(&Msg::Done(Action::Jailbreak, Kit::M875)) && m.regions == [OS] && m.flash[0x1F0_0000] == 0x22, format!("{:?}", msgs.last()));
+    check("875: ... with no OS, Legacy ticked: refused, says to untick it, nothing written", matches!(msgs.last(), Some(Msg::Failed(Why::Refused, s)) if s.contains("Untick Legacy storage")) && m.flash == before, format!("{:?}", msgs.last()));
+    let mut m = MockCalc::new(before.clone(), b"02.00.0202", &[1]);
+    m.flasher_running = true;
+    let msgs = go(&mut m, Action::Jailbreak, true);
+    check("875: ... with no OS: gets the 15 MB OS, its files kept", msgs.last() == Some(&Msg::Done(Action::Jailbreak, Kit::M875Os220)) && m.regions == [OS] && m.flash[user..] == before[user..], format!("{:?}", msgs.last()));
 
     // --- the goodbye after a checked write
     let mut m = calc(b"02.00.0000");
@@ -798,16 +1024,48 @@ fn safety_checks(check: &mut dyn FnMut(&str, bool, String)) {
         unsafe { libc::raise(s) };
     }
     hold::wait_for_write(); // the writing thread itself must not wait for itself
-    let other = std::thread::spawn(|| {
+    // (counted from when that thread runs: on a busy computer it can start late)
+    let (up, started) = std::sync::mpsc::channel();
+    let other = std::thread::spawn(move || {
         let t = Instant::now();
+        let _ = up.send(());
         hold::wait_for_write();
         t.elapsed()
     });
+    let _ = started.recv();
     std::thread::sleep(Duration::from_millis(400));
     let waiting = !other.is_finished();
     drop(held);
     let waited = other.join().unwrap();
     check("hold: a crash waits for the write to end, signals don't stop it", free && waiting && waited >= Duration::from_millis(250) && got.len() == 2, format!("{waited:?}"));
+}
+
+/// 1.0.0: the 15 MB storage is Jailbreak's default. A calculator that can't take it gets the normal jailbreak: no
+/// error, its files untouched, and it says so in the log.
+fn storage_fallback_checks(check: &mut dyn FnMut(&str, bool, String)) {
+    let user = (USER_ADDR - 0xA000_0000) as usize;
+    check("storage: only 02.20 has the image, on both models", Kit::ALL.iter().all(|k| k.storage_image().is_some() == (*k != Kit::M875)), String::new());
+    let cases = [("876 on 02.00", b"876\0\0\xAA", b"02.00.0212", Kit::M876, "off 02.20"), ("875", b"875\0\0U", b"02.00.0202", Kit::M875, "875")];
+    for (what, id, ver, kit, why) in cases {
+        let img = payload::get(kit.image()).unwrap();
+        let mut f = vec![0xFFu8; 0x200_0000];
+        f[..OS_END].copy_from_slice(&payload::get(Kit::M876.image()).unwrap()[..OS_END]);
+        f[..OS_START].fill(0xFF);
+        f[..BOOT_READ].fill(0x5A);
+        f[ID_IN_BOOT..ID_IN_BOOT + 6].copy_from_slice(id);
+        f[VER_IN_IMAGE..][..10].copy_from_slice(ver);
+        f[user + 0x1234..user + 0x9_0000].fill(0x11);
+        let before = f.clone();
+        let mut m = MockCalc::new(f, ver, &[1, 777]);
+        let mut msgs = vec![];
+        job::flash(&mut m, Job { storage: true, ..Job::plain(Action::Jailbreak) }, true, &mut |x| msgs.push(x));
+        let said = msgs.iter().any(|x| matches!(x, Msg::Ev(Event::Status(s)) if s.starts_with("15 MB storage: not for") && s.contains(why)));
+        let os_is = m.flash[OS_START..ID_IN_IMAGE] == img[OS_START..ID_IN_IMAGE] && m.flash[ID_IN_IMAGE + 6..OS_END] == img[ID_IN_IMAGE + 6..OS_END];
+        check(&format!("storage default on an {what}: the normal jailbreak, OS only, files untouched"),
+              msgs.last() == Some(&Msg::Done(Action::Jailbreak, kit)) && m.regions == [(FLASH_ADDR, OS_END - OS_START)] && m.flash[user..] == before[user..] && os_is && said, format!("{:?}", msgs.last()));
+        let msgs: Vec<String> = msgs.iter().map(|x| x.line()).collect();
+        check(&format!("storage default on an {what}: helper lines round trip"), msgs.iter().all(|l| Msg::parse(l).is_some_and(|x| x.line() == *l)), String::new());
+    }
 }
 
 /// Copying the calculator's files off and back, on plain folders standing in for its drive.
@@ -903,7 +1161,36 @@ fn files_checks(check: &mut dyn FnMut(&str, bool, String)) {
             check("files: save: a file that can't be read -> error naming it", matches!(r, Err(Fail::Read(ref n, _)) if n == "CGOS.g3a"), format!("{:?}", r.err()));
         }
     }
+    // Reopening with permission, without the password part: the line starts the app, and tells when it died.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = base.join("it's an app");
+        fs::create_dir_all(&dir).unwrap();
+        for (what, body, stays) in [("stays open", "echo \"$HOME|$USER\" > \"$0.env\"; exec sleep 4", true), ("dies at once", "exit 3", false)] {
+            let exe = dir.join(what);
+            fs::write(&exe, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+            let line = crate::device::reopen_line(&exe.to_string_lossy(), "/Users/o'neil", "o'neil");
+            let ok = std::process::Command::new("/bin/sh").args(["-c", &line]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+            check(&format!("permission: reopened app {what} -> {}", if stays { "ok" } else { "error" }), ok == stays, format!("{ok}"));
+            if stays {
+                let env = fs::read_to_string(dir.join("stays open.env")).unwrap_or_default();
+                check("permission: it keeps the person's own home folder", env.trim() == "/Users/o'neil|o'neil", env);
+            }
+        }
+    }
+    let at = |exe: &str| crate::log::place(std::path::Path::new(exe), Some("/Users/you".into())).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+    check("log: beside the app; for a Mac's .app in Library/Logs, not inside it", at("/a/casio-unlocked") == "/a/casio-unlocked.log" && at("/Applications/Casio Unlocked.app/Contents/MacOS/casio-unlocked") == "/Users/you/Library/Logs/casio-unlocked.log", at("/Applications/Casio Unlocked.app/Contents/MacOS/casio-unlocked"));
+    check("permission: a Mac needs root to write, nothing else does", crate::device::can_write() == (!cfg!(target_os = "macos") || is_root()), String::new());
     let _ = fs::remove_dir_all(&base);
+}
+
+fn is_root() -> bool {
+    #[cfg(unix)]
+    return unsafe { libc::geteuid() } == 0;
+    #[cfg(not(unix))]
+    return false;
 }
 
 /// The calculator's error log on a plain folder standing in for the calc's drive: what is sent, and that it is
@@ -1002,6 +1289,9 @@ fn apps_checks(check: &mut dyn FnMut(&str, bool, String)) {
         }
     }
     check("apps: CG100+ isn't in the list (it has its own section), nothing is picked", APPS.iter().all(|a| !a.files.contains(&"CGOS.g3a")) && apps::no_picks().len() == APPS.len() && apps::no_picks().iter().all(|p| !p), String::new());
+    check("apps: Science isn't one of them any more (CG100+ has its pages)", APPS.iter().all(|a| a.key != "science"), String::new());
+    let strip = image::load_from_memory(include_bytes!("../assets/apps.png")).unwrap();
+    check("apps: an icon for every app", strip.height() as usize == 40 * APPS.len(), format!("{} apps, {} dots", APPS.len(), strip.height()));
     let m876 = payload::get("menu-876.bin").unwrap();
     let m875 = payload::get("menu-875.bin").unwrap();
     check("apps: menu read from mpm.bin (none / 1.1), 875 gets the same menu", menu_kind(None) == Menu::Missing && menu_kind(Some(&m876)) == Menu::Ok && m875 == m876, String::new());
@@ -1024,12 +1314,12 @@ fn apps_checks(check: &mut dyn FnMut(&str, bool, String)) {
     fs::write(drive.join("CGOS.g3a"), b"an older CG100+").unwrap(); // games never touch it
     let all = vec![true; APPS.len()];
     let plan = apps::plan(Some("menu-876.bin"), &all);
-    let look = apps::look(&drive, 10_000_000);
+    let look = apps::look(&drive, 20_000_000);
     check("apps: fake drive: unknown menu seen", look.menu == Menu::Ok && look.menu_is.is_none(), String::new());
     let files: Vec<_> = plan.iter().map(|&(s, d)| crate::storage::Copy { name: d.into(), data: payload::get(s).unwrap() }).collect();
     let exact = crate::storage::bytes_needed(&drive, &files);
     check("apps: space from sizes = space from bytes", look.need(&plan) == exact, format!("{exact} B"));
-    let r = apps::install(&drive, 10_000_000, &plan, &mut |_, _| {});
+    let r = apps::install(&drive, 20_000_000, &plan, &mut |_, _| {});
     check("apps: copy into fake drive", r.is_ok(), format!("{r:?}"));
     let landed = plan.iter().all(|&(s, d)| fs::read(drive.join(d)).ok() == payload::get(s).ok());
     check(&format!("apps: all {} files landed byte for byte", plan.len()), landed, String::new());
@@ -1038,6 +1328,42 @@ fn apps_checks(check: &mut dyn FnMut(&str, bool, String)) {
     let again = apps::look(&drive, 0);
     check("apps: second look: all installed, needs 0", (0..APPS.len()).all(|i| again.installed(i)) && again.need(&plan) == 0, String::new());
     check("apps: copying again with 0 free is fine (nothing to write)", apps::install(&drive, 0, &plan, &mut |_, _| {}).is_ok() && fs::read(drive.join(CG100P_CFG)).ok() == Some(cfg.clone()), String::new());
+
+    // eActivity is two files: with one of them old or missing it isn't installed, and picking it again mends that.
+    let ea = APPS.iter().position(|a| a.key == "eactivity").unwrap();
+    let pick: Vec<bool> = (0..APPS.len()).map(|i| i == ea).collect();
+    let both = apps::plan(None, &pick);
+    let mended = ["EACT.g3a", both[0].1].iter().all(|n| {
+        fs::write(drive.join(n), b"another build's").unwrap();
+        let bad = !apps::look(&drive, 0).installed(ea);
+        let r = apps::install(&drive, 20_000_000, &both, &mut |_, _| {});
+        let one = r.is_ok() && apps::look(&drive, 0).installed(ea);
+        fs::remove_file(drive.join(n)).unwrap();
+        let gone = !apps::look(&drive, 0).installed(ea);
+        bad && one && gone && apps::install(&drive, 20_000_000, &both, &mut |_, _| {}).is_ok() && apps::look(&drive, 0).installed(ea)
+    });
+    // Its part is CGEACT.CGP or .CGEACT.CGP, as the add-in in payload/ wants it: the other name is an old copy.
+    let (now, was) = if both[0].1 == "CGEACT.CGP" { ("CGEACT.CGP", ".CGEACT.CGP") } else { (".CGEACT.CGP", "CGEACT.CGP") };
+    let near = [".CGMINE.CGP", "CGEACT.CGX", "CGMATHS.CGP"];
+    for n in near.iter().chain([&was]) {
+        fs::write(drive.join(n), b"an old copy").unwrap();
+    }
+    fs::remove_file(drive.join(now)).unwrap();
+    let full = apps::install(&drive, 10, &both, &mut |_, _| {});
+    let kept = matches!(full, Err(apps::Fail::NoSpace { .. })) && drive.join(was).exists();
+    let other = apps::install(&drive, 20_000_000, &apps::plan(Some("menu-876.bin"), &apps::no_picks()), &mut |_, _| {}).is_ok() && drive.join(was).exists();
+    let r = apps::install(&drive, 20_000_000, &both, &mut |_, _| {});
+    check("apps: eActivity's part under its other name goes once the new one is there, nothing else does", kept && other && r.is_ok() && !drive.join(was).exists() && drive.join(now).exists() && near.iter().all(|n| drive.join(n).exists()), format!("{kept} {other} {r:?}"));
+    // Not enough room for the old copy and the new one: the old one makes room, but only when that is enough.
+    let part = payload::size(now);
+    fs::remove_file(drive.join(now)).unwrap();
+    fs::write(drive.join(was), vec![7u8; (part.div_ceil(4096) as usize - 3) * 4096]).unwrap();
+    let small = apps::install(&drive, 8192, &both, &mut |_, _| {});
+    let stays = matches!(small, Err(apps::Fail::NoSpace { .. })) && drive.join(was).exists() && !drive.join(now).exists();
+    let need = apps::look(&drive, 0).need(&both);
+    let r = apps::install(&drive, 12288, &both, &mut |_, _| {});
+    check("apps: a full calculator: eActivity's old part makes room for the new one, or nothing changes", stays && need == 12288 && r.is_ok() && !drive.join(was).exists() && apps::look(&drive, 0).installed(ea), format!("{stays} {need} {r:?}"));
+    check("apps: eActivity goes on with its part, the part first", both == [(now, now), ("EACT.g3a", "EACT.g3a")] && mended, format!("{both:?}"));
 
     // Add apps on a nearly full drive: refused before anything is written.
     let drive = base.join("small");
@@ -1070,6 +1396,116 @@ fn apps_checks(check: &mut dyn FnMut(&str, bool, String)) {
     let r = apps::install(&drive, 14_000_000, &apps::plan(Some("menu-876.bin"), &apps::no_picks()), &mut |_, _| {});
     check("apps: the new loader lands, the old one kept as .bak", r.is_ok() && fs::read(drive.join("mpm.bin")).ok().as_ref() == Some(&m876) && fs::read(drive.join("mpm.bin.bak")).ok() == Some(old_loader), format!("{r:?}"));
 
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// The notes for eActivity (src/notes.rs) on a folder standing in for the drive.
+fn notes_checks(check: &mut dyn FnMut(&str, bool, String)) {
+    use crate::notes::{self, DIR, RECORD};
+    use crate::storage::extra;
+    use std::fs;
+
+    let p = notes::pack();
+    let ids: Vec<&str> = p.units.iter().map(|u| u.id.as_str()).collect();
+    let pages = p.pages.iter().filter(|p| p.path.ends_with(".G4E")).count();
+    check("notes: the pages are there, a tick a subject, the Notes app's folders with one each", pages > 100 && ids.contains(&"CHEM") && ids.contains(&"NOTES/MATHS") && !ids.contains(&"NOTES") && p.units.iter().all(|u| !u.title.is_empty() && u.pages > 0), format!("{pages} pages: {ids:?}"));
+    let name = |n: &str| n.split_once('.').is_some_and(|(s, e)| (1..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') && (e == "G4E" || n == "TITLE.TXT"));
+    check("notes: names the calculator takes, at most three folders deep", p.pages.iter().all(|p| p.path.split('/').count() <= 3 && p.path.rsplit('/').next().is_some_and(name) && !p.data.is_empty()), String::new());
+    let (Some(chem), Some(maths)) = (ids.iter().position(|i| *i == "CHEM"), ids.iter().position(|i| *i == "NOTES/MATHS")) else { return };
+
+    let base = std::env::temp_dir().join(format!("cu-selftest-notes-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    // What a folder of files takes in whole clusters, folders too.
+    fn room(d: &std::path::Path) -> u64 {
+        fs::read_dir(d).unwrap().flatten().map(|e| if e.path().is_dir() { 4096 + room(&e.path()) } else { extra("", e.metadata().unwrap().len(), None) }).sum()
+    }
+    let pick = |on: &[usize]| (0..ids.len()).map(|i| on.contains(&i)).collect::<Vec<bool>>();
+    let go = |root: &std::path::Path, on: &[bool], free: u64| {
+        let plan = notes::plan(root, on).map_err(|e| e.to_string())?;
+        notes::install(root, free, &plan, &mut |_| {}).map(|_| plan)
+    };
+    let ours = |f: &str| p.pages.iter().find(|p| p.path == f).map(|p| p.data.clone());
+    let at = |root: &std::path::Path, f: &str| fs::read(root.join(DIR).join(f)).ok();
+    let of = |id: &str| p.pages.iter().filter(|p| p.path.starts_with(&format!("{id}/"))).map(|p| p.path.as_str()).collect::<Vec<_>>();
+
+    // Beside pages of the person's own, on a calculator that never had them.
+    let drive = base.join("calc");
+    fs::create_dir_all(drive.join(DIR).join("CHEM")).unwrap();
+    let own = [("MINE.G4E", "a page of mine"), ("CHEM/MYLAB.G4E", "my lab"), ("CHEM/OTHER.TMP", "no page of ours")];
+    own.iter().for_each(|(n, t)| fs::write(drive.join(DIR).join(n), t).unwrap());
+    let mine = || own.iter().all(|(n, t)| at(&drive, n).as_deref() == Some(t.as_bytes()));
+    let on = pick(&[chem, maths]);
+    let need = notes::need(&notes::on_drive(&drive), &on);
+    let before = room(&drive);
+    let short = notes::plan(&drive, &on).map(|p| p.need).unwrap_or(0);
+    let r = go(&drive, &on, short.saturating_sub(1));
+    check("notes: one byte short: refused, nothing written", short > 0 && r.is_err() && room(&drive) == before && !drive.join(RECORD).exists(), format!("needs {short}"));
+    let r = go(&drive, &on, short);
+    let took = room(&drive) - before;
+    let all: Vec<&str> = of("CHEM").into_iter().chain(of("NOTES/MATHS")).chain(["NOTES/TITLE.TXT"]).collect();
+    check("notes: two subjects land byte for byte, with their folders' titles", r.is_ok() && all.iter().all(|f| at(&drive, f) == ours(f)), format!("{} files, {:?}", all.len(), r.as_ref().err()));
+    check("notes: no other subject does, nothing is left over, and the person's own files stay", mine() && !drive.join(DIR).join("NOTES/FURTHER").exists() && !crate::files::scan(&drive).unwrap().iter().any(|e| e.name.ends_with(".TMP") && e.name != "EACT/CHEM/OTHER.TMP"), String::new());
+    check("notes: they take no more room than was said, and it is said the same before the copy", took <= short && need >= took && need <= took + 65536, format!("took {took}, said {need}, checked {short}"));
+    let sizes = notes::on_drive(&drive);
+    check("notes: seen as there, the others not; again they need nothing", notes::installed(&sizes, chem) && notes::installed(&sizes, maths) && (0..ids.len()).filter(|i| notes::installed(&sizes, *i)).count() == 2 && notes::need(&sizes, &on) == 0, String::new());
+    check("notes: again on a full calculator: nothing to write", go(&drive, &on, 0).is_ok_and(|p| p.put.is_empty() && p.kept.is_empty()), String::new());
+
+    // Changed on the calculator: it stays, and is named. Also when the page is one this app never put there.
+    let (a, b) = (of("CHEM")[0], of("CHEM")[1]);
+    fs::write(drive.join(DIR).join(a), b"changed by hand").unwrap();
+    fs::remove_file(drive.join(DIR).join(b)).unwrap();
+    let r = go(&drive, &on, 1 << 20);
+    check("notes: a page changed on the calculator stays and is named, a missing one comes back", r.as_ref().is_ok_and(|p| p.kept == [a] && p.put.len() == 1) && at(&drive, a).as_deref() == Some(b"changed by hand") && at(&drive, b) == ours(b), String::new());
+    let r = go(&drive, &on, 1 << 20);
+    check("notes: and so it does the next time", r.is_ok_and(|p| p.kept == [a] && p.put.is_empty()) && at(&drive, a).as_deref() == Some(b"changed by hand"), String::new());
+    fs::write(drive.join(DIR).join(a), ours(a).unwrap()).unwrap();
+
+    // What an earlier version put there: replaced when it has another text now, taken off when its name is gone. The record is
+    // made as that version would have made it.
+    let (old, left) = (b"what the page said before".to_vec(), "CHEM/99GONE.G4E");
+    fs::write(drive.join(DIR).join(b), &old).unwrap();
+    fs::write(drive.join(DIR).join(left), &old).unwrap();
+    let rec = fs::read_to_string(drive.join(RECORD)).unwrap_or_default();
+    let line = |f: &str| format!("{}\r\n", notes::mark(f, &old));
+    fs::write(drive.join(RECORD), rec.replacen("[CHEM]\r\n", &format!("[CHEM]\r\n{}{}", line(b), line(left)), 1)).unwrap();
+    let r = go(&drive, &on, 1 << 20);
+    check("notes: an earlier version's page is replaced, one that is no more goes, the person's stay", r.is_ok_and(|p| p.kept.is_empty() && p.gone == [left]) && at(&drive, b) == ours(b) && at(&drive, left).is_none() && mine(), String::new());
+    let r = go(&drive, &pick(&[maths]), 0);
+    fs::write(drive.join(DIR).join(b), &old).unwrap();
+    let again = go(&drive, &on, 1 << 20);
+    check("notes: the record forgets old versions, and keeps the subjects that weren't ticked", r.is_ok() && again.is_ok_and(|p| p.kept == [b]) && fs::read_to_string(drive.join(RECORD)).is_ok_and(|t| t.contains("[CHEM]") && t.contains("[NOTES/MATHS]")), String::new());
+
+    // The cable pulled at any point: the next copy finishes it and takes nothing for the person's.
+    let mut ok = true;
+    for stop in [0, 1, 5, 11, 30, 49] {
+        let root = base.join(format!("cut{stop}"));
+        fs::create_dir_all(&root).unwrap();
+        let plan = notes::plan(&root, &on).unwrap();
+        let mut n = 0;
+        let cut = notes::install_until(&root, 1 << 30, &plan, &mut |_| {}, &mut || {
+            n += 1;
+            if n > stop { Err(std::io::Error::other("cable")) } else { Ok(()) }
+        });
+        let r = go(&root, &on, 1 << 30);
+        ok &= cut.is_err() && r.is_ok_and(|p| p.kept.is_empty()) && all.iter().all(|f| at(&root, f) == ours(f)) && !crate::files::scan(&root).unwrap().iter().any(|e| e.name.ends_with(".TMP"));
+    }
+    check("notes: cut off anywhere, the next copy finishes it", ok, String::new());
+
+    // Together with the apps: one space check, and nothing of either when it fails.
+    let root = base.join("both");
+    fs::create_dir_all(&root).unwrap();
+    let list = [("Pips.g3a", "Pips.g3a")];
+    let n = notes::plan(&root, &on).unwrap().need + extra("", payload::size("Pips.g3a"), None);
+    let r = apps::install_with(&root, n - 1, &list, &[], &on, &mut |_, _| {});
+    let refused = matches!(r, Err(apps::Fail::NoSpace { need, .. }) if need == n) && fs::read_dir(&root).unwrap().count() == 0;
+    let mut last = (0, 0);
+    let mut steady = true;
+    let r = apps::install_with(&root, n, &list, &[], &on, &mut |a, t| {
+        steady &= a >= last.0 && a <= t && (last.1 == 0 || last.1 == t);
+        last = (a, t);
+    });
+    check("notes: with an app: one space check for both, then both, and one bar for both", refused && r.is_ok_and(|d| d.notes == all.len() + 1 && d.kept.is_empty()) && root.join("Pips.g3a").exists() && at(&root, a) == ours(a) && steady && last.0 == last.1, format!("needs {n}, bar {last:?}"));
+    check("notes: without a tick nothing is made", apps::install_with(&base, 0, &[], &[], &pick(&[]), &mut |_, _| {}).is_ok() && !base.join(DIR).exists() && !base.join(RECORD).exists(), String::new());
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -1189,11 +1625,17 @@ fn cgplus_checks(check: &mut dyn FnMut(&str, bool, String)) {
     check("cg100+: a list for a later app says so", sw("\"format\":1", "\"format\":2") == Err(Bad::NeedsNewerApp), String::new());
     let theirs = ["CG100P.CFG", "cg100p.var", "CG100P.LOG", "mpm.bin", "MPM.BIN", "CGSUBJ.TXT", "My files/a.txt", "CUDB/A.TXT", "CGPLUS.INF", "a/b/c.txt", "", ".", "..", "toolongname.g3a", "CGNEW00.TMP"];
     let took: Vec<_> = theirs.iter().filter(|n| legal(n)).collect();
+    let dots = [".CG100P.CFG", ".CGNEW01.TMP", ".CGNEW01.CGP", ".CGP", "..CGAAA.CGP", ".CGAAA.g3a", ".Trashes", ".MINE.CGP", ".CGTOOLONG.CGP", "My/.CGAAA.CGP", ".CGAAA.CGP/x"];
+    let took_dots: Vec<_> = dots.iter().filter(|n| legal(n)).collect();
+    check("cg100+: a dot in front is fine for CG100+'s part files and for nothing else", took_dots.is_empty() && legal(".CGPYTHON.CGP") && legal(".CGLANGVI.CGP"), format!("{took_dots:?}"));
     check("cg100+: names that may never be written or removed", took.is_empty() && legal("CGPYTHON.CGP") && legal("CGOS.g3a"), format!("{took:?}"));
 
     // --- which list wins
-    let net = best(own.clone(), Some(l1.clone()));
-    check("cg100+: a newer list wins over the app's, and still knows the app's version", net.version == "2.0.0" && own.parts[0].files.iter().all(|f| net.version_of(&f.sha256) == Some(own.version.as_str())), String::new());
+    // (newer than any CG100+ this app will ever hold)
+    let net = best(own.clone(), Some(List { version: "99.0.0".into(), ..l1.clone() }));
+    check("cg100+: a newer list wins over the app's, and still knows the app's version", net.version == "99.0.0" && own.parts[0].files.iter().all(|f| net.version_of(&f.sha256) == Some(own.version.as_str())), String::new());
+    let at = |v: &str| List { version: v.into(), ..l1.clone() };
+    check("cg100+: 2.0.2.1 wins over 2.0.2 on the net, 2.0.3 over 2.0.2.1", best(at("2.0.2.1"), Some(at("2.0.2"))).version == "2.0.2.1" && best(at("2.0.2.1"), Some(at("2.0.3"))).version == "2.0.3", String::new());
     check("cg100+: the app's own wins when it is later, or alone", best(l2.clone(), Some(l1.clone())).version == "2.1.0" && best(own.clone(), None) == own, String::new());
 
     // --- the cache
@@ -1247,6 +1689,8 @@ fn cgplus_checks(check: &mut dyn FnMut(&str, bool, String)) {
     old_core[0x7000..0x700e].fill(0);
     let mut l1k = l1.clone();
     l1k.known.push((payload::sha256_hex(&old_core), "1.0.2".into()));
+    let mut l1s = l1.clone();
+    l1s.known.push((payload::sha256_hex(&old_core), "2.0.0".into()));
     let states = [
         ("nothing", home(&Usb::None, false, None, None, &l1), Home::Plug),
         ("OS Update", home(&Usb::Update, false, None, None, &l1), Home::OsMode),
@@ -1260,10 +1704,12 @@ fn cgplus_checks(check: &mut dyn FnMut(&str, bool, String)) {
         ("menu, no CG100+", show(&drive("menu", &[("mpm.bin", mpm)]), false, &l1), Home::Add),
         ("1.0.2", show(&drive("v102", &[("mpm.bin", mpm), ("CGOS.g3a", &old_core)]), true, &l1k), Home::Update(Some("1.0.2".into()))),
         ("a build nobody knows", show(&drive("test", &[("mpm.bin", mpm), ("CGOS.g3a", &old_core)]), true, &l1), Home::Update(None)),
+        ("another build of this version", show(&drive("same", &[("mpm.bin", mpm), ("CGOS.g3a", &old_core)]), true, &l1s), Home::Update(Some("2.0.0".into()))),
         ("CG100+ cut short", show(&drive("cut", &[("mpm.bin", mpm), ("CGOS.g3a", &old_core[..30_000])]), true, &l1k), Home::Mend { cut: false }),
         ("not an add-in", show(&drive("junk", &[("mpm.bin", mpm), ("CGOS.g3a", &old)]), true, &l1), Home::Mend { cut: false }),
         ("2.0.0 by hand, all there", show(&drive("hand", &b1.iter().map(|(n, d)| (*n, d.as_slice())).collect::<Vec<_>>()), true, &l1), Home::Current("2.0.0".into())),
         ("2.0.0 by hand, a needed part missing", show(&drive("hand2", &[("mpm.bin", mpm), ("CGOS.g3a", &b1[0].1)]), true, &l1), Home::Partial),
+        ("eActivity's own part file beside it", show(&drive("eact", &b1.iter().map(|(n, d)| (*n, d.as_slice())).chain([("CGEACT.CGP", b2[1].1.as_slice())]).collect::<Vec<_>>()), true, &l1), Home::Current("2.0.0".into())),
         ("a part from another build", show(&drive("mix", &[("mpm.bin", mpm), ("CGOS.g3a", &b1[0].1), ("CGAAA.CGP", &b2[1].1)]), true, &l1), Home::Mend { cut: false }),
         ("a part cut short", show(&drive("short", &[("mpm.bin", mpm), ("CGOS.g3a", &b1[0].1), ("CGAAA.CGP", &b1[1].1[..9000])]), true, &l1), Home::Mend { cut: false }),
     ];
@@ -1301,7 +1747,7 @@ fn cgplus_checks(check: &mut dyn FnMut(&str, bool, String)) {
 
     // --- choices
     // The rows here are the two parts that may be left out: bbb, ccc.
-    let ticks = |on: &[bool]| Ticks { on: on.to_vec(), board: vec![None; on.len()] };
+    let ticks = |on: &[bool]| Ticks { on: on.to_vec(), board: vec![None; on.len()], files: None };
     let id = |l: &List, t: &Ticks| l.parts.iter().zip(l.wanted(t, true)).filter(|(_, on)| *on).map(|(p, _)| p.id.clone()).collect::<Vec<_>>().join(" ");
     let none = OnCalc::default();
     check("cg100+: first ticks: needed parts and the defaults", id(&l1, &picks(&l1, &none, true, 9_000_000)) == "core aaa bbb", String::new());
@@ -1329,6 +1775,154 @@ fn cgplus_checks(check: &mut dyn FnMut(&str, bool, String)) {
     check("cg100+: 2.0.0 -> 2.1.0 is offered", show(&root, true, &l2) == Home::Update(Some("2.0.0".into())), String::new());
     let r = run(&root, 9_000_000, &l2, None, usize::MAX);
     check("cg100+: an update keeps the choice (a default part left out stays out)", r.0.is_ok() && holds(&root, &b2, &[0, 1]) && safe(&root), format!("{r:?}"));
+    // eActivity's part file looks like one of CG100+'s: no update, choice or repair may touch it, even if a record names it.
+    {
+        let part = b2[3].1.clone();
+        let root = drive("eact2", &[mine, &[("CGEACT.CGP", &part), ("CGOLD.CGP", &b1[3].1)]].concat());
+        let there = |root: &Path| fs::read(root.join("CGEACT.CGP")).ok().as_ref() == Some(&part) && safe(root);
+        let mut ok = vec![];
+        for (l, t) in [(&l1, Some(ticks(&[true, true]))), (&l2, None), (&l2, Some(ticks(&[false, false])))] {
+            let mut on = look(&root, true).plus;
+            let mut r = on.record.take().unwrap_or_default();
+            r.files.push("CGEACT.CGP".into());
+            on.record = Some(r);
+            let t2 = t.clone().unwrap_or_else(|| picks(l, &on, true, 9_000_000));
+            ok.push(!plan(l, &t2, &on, true, false).remove.iter().any(|n| n.eq_ignore_ascii_case("cgeact.cgp")));
+            ok.push(run(&root, 9_000_000, l, t, usize::MAX).0.is_ok() && there(&root));
+        }
+        check("cg100+: an update, a choice or a repair never removes eActivity's CGEACT.CGP; CG100+'s own old part goes", ok.iter().all(|o| *o) && !root.join("CGOLD.CGP").exists() && holds(&root, &b2, &[0, 1]), format!("{ok:?}"));
+    }
+    // Part files with a dot in front (CG100+ hides them that way), over the same parts without one, and back.
+    {
+        let dot = |b: Files| -> Files { b.into_iter().map(|(n, d)| (if n.ends_with(".CGP") { &*Box::leak(format!(".{n}").into_boxed_str()) } else { n }, d)).collect() };
+        let (b3, b4) = (dot(build("0000cccc", 9000)), build("0000dddd", 12_000));
+        for (_, d) in b3.iter().chain(&b4) {
+            fs::write(cache.join(payload::sha256_hex(d)), d).unwrap();
+        }
+        let l3 = parse_list(&text("2.2.0", "0000cccc", &b3, ""));
+        check("cg100+: a list whose part files start with a dot is read", l3.is_ok(), format!("{:?}", l3.as_ref().err()));
+        if let (Ok(l3), Ok(l4)) = (l3, parse_list(&text("2.3.0", "0000dddd", &b4, ""))) {
+            let gone = |root: &Path, b: &Files| (1..4).all(|i| !root.join(b[i].0).exists());
+            let on = |root: &Path| run(root, 9_000_000, &l1, None, usize::MAX).0.expect("2.0.0 goes on");
+            // Another part of eActivity's, and dotted files nobody knows: never touched, and no reason for a repair.
+            let (eact, odd) = (b2[3].1.clone(), b2[2].1.clone());
+            let strangers: [(&str, &[u8]); 4] = [("CGEACT.CGP", &eact), (".CGEACT.CGP", &eact), (".CGMINE.CGP", &odd), (".CGMINE.TXT", b"mine")];
+            let kept = |root: &Path| strangers.iter().all(|(n, d)| fs::read(root.join(n)).ok().as_deref() == Some(*d));
+            let root = drive("dots", &[mine, &strangers].concat());
+            on(&root);
+            let r = run(&root, 9_000_000, &l3, None, usize::MAX);
+            check("cg100+: parts under dotted names replace the ones without", r.0.is_ok() && holds(&root, &b3, &[0, 1, 2]) && gone(&root, &b1) && show(&root, true, &l3) == Home::Current("2.2.0".into()) && safe(&root), format!("{r:?} {:?}", show(&root, true, &l3)));
+            check("cg100+: eActivity's part under either name and unknown dotted files stay", kept(&root), String::new());
+            let r = run(&root, 9_000_000, &l4, None, usize::MAX);
+            check("cg100+: a later list without the dots works too: the dotted parts go", r.0.is_ok() && holds(&root, &b4, &[0, 1, 2]) && gone(&root, &b3) && kept(&root) && show(&root, true, &l4) == Home::Current("2.3.0".into()), format!("{r:?}"));
+
+            // Put on by hand (no record): the parts on the drive are the choice, under either name.
+            let hand: Vec<(&str, &[u8])> = [0usize, 1, 3, 4].iter().map(|i| (b1[*i].0, b1[*i].1.as_slice())).collect();
+            let k = look(&drive("dots-hand", &hand), true);
+            check("cg100+: a part there without the dot counts as chosen for a dotted list", id(&l3, &picks(&l3, &k.plus, true, 9_000_000)) == id(&l1, &picks(&l1, &k.plus, true, 9_000_000)) && new_rows(&l3, &k.plus, true) == new_rows(&l1, &k.plus, true), id(&l3, &picks(&l3, &k.plus, true, 9_000_000)));
+
+            // A dotted part no list has any more: gone when the record says this app put it there, else left alone.
+            // The names come from the list and the record only, so a new part needs no change here.
+            let mut b5 = dot(build("0000eeee", 15_000));
+            b5[3].0 = ".CGDDD.CGP";
+            for (_, d) in &b5 {
+                fs::write(cache.join(payload::sha256_hex(d)), d).unwrap();
+            }
+            let l5 = parse_list(&text("2.4.0", "0000eeee", &b5, "")).expect("list 5");
+            let every = Some(ticks(&[true, true]));
+            for (what, stop) in [("", usize::MAX), (", also after a cut-off update", 1)] {
+                let root = drive("dots-gone", &[mine, &strangers].concat());
+                let _ = fs::remove_file(root.join("CGPLUS.INF"));
+                let first = run(&root, 9_000_000, &l3, every.clone(), usize::MAX).0.is_ok() && root.join(".CGCCC.CGP").exists();
+                let cut = run(&root, 9_000_000, &l5, every.clone(), stop).0.is_err() == (stop == 1);
+                let r = run(&root, 9_000_000, &l5, every.clone(), usize::MAX);
+                check(&format!("cg100+: a dotted part the new list hasn't got goes{what}, files nobody put there stay"), first && cut && r.0.is_ok() && !root.join(".CGCCC.CGP").exists() && holds(&root, &b5, &[0, 1, 2, 3]) && kept(&root) && show(&root, true, &l5) == Home::Current("2.4.0".into()), format!("{first} {cut} {r:?}"));
+            }
+
+            // The Vietnamese pages were an add-in of their own for a while: a CG100+ that has them takes our add-in away.
+            {
+                let addin = |name: &[u8], ours: bool| -> Vec<u8> {
+                    let mut d = core("0000ffff", 40_000);
+                    d[0x40..0x50].fill(0);
+                    d[0x40..0x40 + name.len()].copy_from_slice(name);
+                    if ours {
+                        d[0x7100..0x7108].copy_from_slice(b"CGBUILD:");
+                    }
+                    d
+                };
+                let mut b6 = dot(build("0000abcd", 18_000));
+                b6[3].0 = ".CGVN.CGP";
+                for (_, d) in &b6 {
+                    fs::write(cache.join(payload::sha256_hex(d)), d).unwrap();
+                }
+                let l6 = parse_list(&text("2.5.0", "0000abcd", &b6, "")).expect("list 6");
+                let (ours, other, physics) = (addin(b"Science", true), addin(b"Science", false), addin(b"Physics", true));
+                let left = |l: &List, a: &[u8], b: &[u8]| {
+                    let root = drive("sci-app", &[mine, &[("Science.g3a", a), (".CGVNSCI.g3a", b)]].concat());
+                    let ok = run(&root, 9_000_000, l, every.clone(), usize::MAX).0.is_ok() && safe(&root) && matches!(show(&root, true, l), Home::Current(_));
+                    (ok, root.join("Science.g3a").exists(), root.join(".CGVNSCI.g3a").exists())
+                };
+                let got = [left(&l6, &ours, &ours), left(&l6, &other, &physics), left(&l3, &ours, &ours)];
+                check("cg100+: our Science add-in goes when CG100+ brings its pages; another add-in of that name stays, and a CG100+ without them leaves it", got == [(true, false, false), (true, true, true), (true, true, true)], format!("{got:?}"));
+            }
+
+            // Prob Sim had a part of its own for some days; the CG100+ with Casio's apps in a part has it in there. Nothing knows a
+            // copy somebody put on by hand.
+            {
+                let mut b7 = dot(build("0000abce", 18_000));
+                b7[1].0 = ".CGCASIO.CGP";
+                for (_, d) in &b7 {
+                    fs::write(cache.join(payload::sha256_hex(d)), d).unwrap();
+                }
+                let l7 = parse_list(&text("2.6.0", "0000abce", &b7, "")).expect("list 7");
+                let old = part("0000aaaa", 9_000, 3);
+                let left = |l: &List, prob: &[u8]| {
+                    let root = drive("prob", &[mine, &[(".CGPROB.CGP", prob)]].concat());
+                    let ok = run(&root, 9_000_000, l, every.clone(), usize::MAX).0.is_ok() && safe(&root) && matches!(show(&root, true, l), Home::Current(_));
+                    (ok, root.join(".CGPROB.CGP").exists())
+                };
+                let got = [left(&l7, &old), left(&l7, b"not a part"), left(&l3, &old)];
+                check("cg100+: the old Prob Sim part goes when Casio's apps are a part; no other file of that name, and not with a CG100+ from before", got == [(true, false), (true, true), (true, true)], format!("{got:?}"));
+            }
+
+            // The old copies are there until the new ones were read back.
+            let root = drive("dots-bad", mine);
+            on(&root);
+            let k = look(&root, true).plus;
+            let p = plan(&l3, &picks(&l3, &k, true, 9_000_000), &k, true, false);
+            let r = put(&root, 9_000_000, &p, &gather(&cache, &p).unwrap(), &mut || Ok(()), &mut |_, _| {});
+            let whole = (1..3).all(|i| fs::read(root.join(b1[i].0)).ok().as_ref() == Some(&b1[i].1));
+            fs::write(root.join(b3[1].0), b"went wrong").unwrap();
+            let f = finish(&root, &p, &mut |_, _| {});
+            let still = (1..3).all(|i| fs::read(root.join(b1[i].0)).ok().as_ref() == Some(&b1[i].1));
+            let h = show(&root, true, &l3);
+            let r2 = run(&root, 9_000_000, &l3, None, usize::MAX);
+            check("cg100+: with room, the parts without the dot go only after every new file was read back", r.is_ok() && whole && f.is_err() && still && h == Home::Mend { cut: true } && r2.0.is_ok() && gone(&root, &b1) && holds(&root, &b3, &[0, 1, 2]), format!("{whole} {f:?} {still} {h:?} {r2:?}"));
+
+            for (what, free) in [("room for both", 9_000_000u64), ("only just enough", 40_000)] {
+                let (mut at, mut bad) = (0, vec![]);
+                loop {
+                    let _ = fs::remove_dir_all(base.join("dots-pull"));
+                    let root = drive("dots-pull", mine);
+                    on(&root);
+                    if run(&root, free, &l3, None, at).0.is_ok() {
+                        break;
+                    }
+                    let core = fs::read(root.join("CGOS.g3a")).unwrap_or_default();
+                    let parts = |b: &Files| (1..3).all(|i| fs::read(root.join(b[i].0)).ok().as_ref() == Some(&b[i].1));
+                    let starts = (core == b1[0].1 && parts(&b1)) || (core == b3[0].1 && parts(&b3));
+                    let h = show(&root, true, &l3);
+                    let fine = h == Home::Mend { cut: true } || (at == 0 && h == Home::Update(Some("2.0.0".into())));
+                    let r = run(&root, 9_000_000, &l3, None, usize::MAX);
+                    if !fine || !safe(&root) || (free > 700_000 && !starts) || r.0.is_err() || tmp(&root) || !holds(&root, &b3, &[0, 1, 2]) || !gone(&root, &b1) {
+                        bad.push(format!("step {at}: {h:?}, whole {starts}, {r:?}"));
+                    }
+                    at += 1;
+                }
+                check(&format!("cg100+: to dotted names, cable out at each step, {what}: one press repairs"), at > 5 && bad.is_empty(), format!("{at} places {bad:?}"));
+            }
+        }
+    }
     check("cg100+: a loader this app doesn't know is left alone", fs::read(root.join("mpm.bin")).unwrap() == b1[4].1, String::new());
     let mut l2r = l2.clone();
     l2r.replaces.push(own_loader.clone());
@@ -1394,7 +1988,7 @@ fn cgplus_checks(check: &mut dyn FnMut(&str, bool, String)) {
         }
         check(&format!("cg100+: cable out at each step, {what}: message, then one press repairs"), cuts > 5 && bad.is_empty(), format!("{cuts} places, CG100+ still starts after {old_whole} {bad:?}"));
     }
-    let r = Record { version: "2.0.0".into(), writing: false, core: sha.clone(), parts: vec![("a".into(), true), ("b".into(), false)], subjects: vec![("maths".into(), Some("edexcel".into())), ("physics".into(), Some(String::new())), ("biology".into(), None)], tell: false, files: vec!["CGOS.g3a".into()] };
+    let r = Record { version: "2.0.0".into(), writing: false, core: sha.clone(), parts: vec![("a".into(), true), ("b".into(), false)], subjects: vec![("maths".into(), Some("edexcel".into())), ("physics".into(), Some(String::new())), ("biology".into(), None)], tell: false, files: vec!["CGOS.g3a".into()], own: vec![("cgx".into(), true), ("cgy".into(), false)] };
     check("cg100+: the record reads back; one cut short asks for a repair", Record::parse(&r.text()) == r && Record::parse(&r.text()[..20]).writing && Record::parse("").writing && Record::parse(&r.text().replace("CGOS.g3a", "CG100P.CFG")).files.is_empty(), String::new());
     let _ = fs::remove_dir_all(&base);
 }
@@ -1428,7 +2022,7 @@ fn subject_checks(check: &mut dyn FnMut(&str, bool, String)) {
     };
     // (file, title, size, needed, on, needs, subject, boards, storage)
     type P = (&'static str, &'static str, usize, bool, bool, &'static str, &'static str, &'static str, bool);
-    const PARTS: [P; 9] = [
+    const PARTS: [P; 11] = [
         ("CGPYTHON.CGP", "Python", 200_000, false, true, "", "", "", false),
         ("CGMATHS.CGP", "A-level Maths", 800_000, true, true, "", "maths", "\"aqa\",\"edexcel\"", false),
         ("CGFURTH.CGP", "Further Maths", 400_000, false, true, "\"cgmaths\"", "further", "\"aqa\",\"edexcel\",\"ocr\",\"mei\",\"all\"", false),
@@ -1437,6 +2031,8 @@ fn subject_checks(check: &mut dyn FnMut(&str, bool, String)) {
         ("CGDISC.CGP", "Discrete", 90_000, false, true, "\"cgcs\"", "further", "\"aqa\",\"all\"", false),
         ("CGAPPS.CGP", "Geometry, Financial", 120_000, false, true, "", "", "", false),
         ("CGGIAC.CGP", "giac", 3_000_000, false, true, "\"cgmaths\"", "", "", true),
+        ("CGPROB.CGP", "Prob Sim", 16_000, false, true, "", "", "", false),
+        ("CGLANGVI.CGP", "CG100+ in Vietnamese", 620_000, false, false, "", "", "", false),
         ("CGGEO.CGP", "Geography", 60_000, false, true, "", "geography", "\"aqa\"", false),
     ];
     // geo: with the later subject.
@@ -1447,7 +2043,7 @@ fn subject_checks(check: &mut dyn FnMut(&str, bool, String)) {
             format!(r#"{{"name":"{n}","size":{},"sha256":"{}","build":"{mark}","url":"https://example.org/{n}"{}}}"#, d.len(), payload::sha256_hex(d), if big { r#","storage":"big""# } else { "" })
         };
         let mut parts = vec![format!(r#"{{"id":"cgos","title":"CG100+","about":"","needed":true,"on":true,"files":[{}]}}"#, entry("CGOS.g3a", &files[1].1, set, false))];
-        for (i, p) in PARTS.iter().enumerate().filter(|(i, _)| geo || *i < 8) {
+        for (i, p) in PARTS.iter().enumerate().filter(|(i, _)| geo || PARTS[*i].0 != "CGGEO.CGP") {
             let mark = if p.8 { "GIACRUN1" } else { set };
             let d = cgp(mark, p.2, if p.8 { 99 } else { fill + i as u8 });
             let subject = if p.6.is_empty() { String::new() } else { format!(r#""subject":"{}","level":"A-level","boards":[{}],"#, p.6, p.7) };
@@ -1464,7 +2060,7 @@ fn subject_checks(check: &mut dyn FnMut(&str, bool, String)) {
         fs::write(cache.join(payload::sha256_hex(d)), d).unwrap();
     }
     let names = |l: &List| l.rows().iter().map(|r| r.id.clone()).collect::<Vec<_>>().join(" ");
-    check("subjects: one row for each, with all its parts; then what is no subject", names(&l1) == "maths further physics computing cgpython cgapps cggiac" && l1.rows()[1].parts.len() == 2 && l1.rows()[0].always && !l1.rows()[1].always, names(&l1));
+    check("subjects: one row for each, with all its parts; then what is no subject", names(&l1) == "maths further physics computing cgpython cgapps cggiac cgprob cglangvi" && l1.rows()[1].parts.len() == 2 && l1.rows()[0].always && !l1.rows()[1].always, names(&l1));
     check("subjects: a later version's subject needs no new app", names(&l2).contains("computing geography"), names(&l2));
     let bad = [t1.replacen("\"subject\":\"maths\"", "\"subject\":\"Maths = x\"", 1), t1.replacen("\"edexcel\"", "\"ed excel\"", 1)];
     check("subjects: a name that can't go in CGSUBJ.TXT is refused", bad.iter().all(|t| matches!(parse_list(t), Err(Bad::Damaged(_)))), String::new());
@@ -1480,11 +2076,11 @@ fn subject_checks(check: &mut dyn FnMut(&str, bool, String)) {
     };
     let none = OnCalc::default();
     let t = picks(&l1, &none, true, 14_000_000);
-    check("subjects: pressing on gives A-level Maths with AQA, and the rest that is no subject", show(&l1, &t) == "maths=aqa cgpython cgapps cggiac", show(&l1, &t));
+    check("subjects: pressing on gives A-level Maths with AQA, and the rest that is no subject", show(&l1, &t) == "maths=aqa cgpython cgapps cggiac cgprob", show(&l1, &t));
     let t = picks(&l1, &none, false, 4_600_000);
-    check("subjects: on 4.7 MB nothing for 15 MB is ticked", show(&l1, &t) == "maths=aqa cgpython cgapps", show(&l1, &t));
+    check("subjects: on 4.7 MB nothing for 15 MB is ticked", show(&l1, &t) == "maths=aqa cgpython cgapps cgprob", show(&l1, &t));
     let t = picks(&l1, &none, false, 1_640_000);
-    check("subjects: what doesn't fit isn't ticked by itself", show(&l1, &t) == "maths=aqa cgpython", format!("{} takes {}", show(&l1, &t), l1.takes(&t, false)));
+    check("subjects: what doesn't fit isn't ticked by itself", show(&l1, &t) == "maths=aqa cgpython cgprob", format!("{} takes {}", show(&l1, &t), l1.takes(&t, false)));
     let mut t = picks(&l1, &none, true, 14_000_000);
     set(&l1, &mut t, "maths", true, Some(1));
     set(&l1, &mut t, "further", true, Some(4));
@@ -1494,6 +2090,39 @@ fn subject_checks(check: &mut dyn FnMut(&str, bool, String)) {
     check("subjects: Further Maths brings the file its Discrete needs, and Computer Science stays unticked", w(&t).contains("cgcs") && !show(&l1, &t).contains("computing"), w(&t));
     let c = l2.carry(&l1, &t, picks(&l2, &none, true, 14_000_000));
     check("subjects: another list in between keeps the answers", show(&l2, &c) == show(&l1, &t), show(&l2, &c));
+
+    // --- every file with a tick of its own. "must": only the core and Python can't be left out.
+    let lm = parse_list(&t1.replace(r#""needed":true"#, r#""must":false,"needed":true"#).replacen(r#""must":false"#, r#""must":true"#, 1).replacen(r#""id":"cgpython""#, r#""must":true,"id":"cgpython""#, 1)).expect("a list with must");
+    let at = |l: &List, id: &str| l.parts.iter().position(|p| p.id == id).expect("a part");
+    let wm = |t: &Ticks| lm.parts.iter().zip(lm.wanted(t, true)).filter(|x| x.1).map(|x| x.0.id.clone()).collect::<Vec<_>>().join(" ");
+    check("files: an older list's needed parts can't be left out", l1.parts[at(&l1, "cgmaths")].must && !lm.parts[at(&lm, "cgmaths")].must, String::new());
+    let mut a = picks(&lm, &none, true, 14_000_000);
+    lm.set_all(&mut a, true, true);
+    check("files: all of them", wm(&a).split(' ').count() == lm.parts.len() && a.on.iter().all(|x| *x), wm(&a));
+    let mut s = a.clone();
+    lm.set_all(&mut s, true, false);
+    check("files: all of them on 4.7 MB leaves out what is for 15 MB", !lm.wanted(&s, false)[at(&lm, "cggiac")] && lm.wanted(&s, false)[at(&lm, "cglangvi")], String::new());
+    let mut b = a.clone();
+    lm.set_all(&mut b, false, true);
+    check("files: none leaves what CG100+ can't do without, and no subject", wm(&b) == "cgos cgpython" && lm.answers(&b).is_none(), wm(&b));
+    lm.set_file(&mut b, at(&lm, "cgpython"), false, true);
+    check("files: what can't be left out stays", wm(&b) == "cgos cgpython", wm(&b));
+    lm.set_file(&mut b, at(&lm, "cgdisc"), true, true);
+    check("files: a file brings the one it needs, whose subject stays unticked", wm(&b) == "cgos cgpython cgcs cgdisc" && show(&lm, &b) == "further=aqa cgpython", format!("{} / {}", wm(&b), show(&lm, &b)));
+    lm.set_file(&mut b, at(&lm, "cgcs"), false, true);
+    check("files: without a file goes what needs it, and the subject with its last file", wm(&b) == "cgos cgpython" && show(&lm, &b) == "cgpython", format!("{} / {}", wm(&b), show(&lm, &b)));
+    lm.set_file(&mut b, at(&lm, "cgphys"), true, true);
+    lm.set_file(&mut b, at(&lm, "cgapps"), true, true);
+    check("files: a subject's file ticks the subject", show(&lm, &b) == "physics cgpython cgapps", show(&lm, &b));
+    let row = |l: &List, id: &str| l.rows().iter().position(|r| r.id == id).expect("a row");
+    let mut c = b.clone();
+    lm.set_row(&mut c, row(&lm, "further"), true, true);
+    check("files: a subject ticked afterwards brings its files", wm(&c) == "cgos cgpython cgmaths cgfurth cgphys cgcs cgdisc cgapps", wm(&c));
+    lm.set_row(&mut c, row(&lm, "physics"), false, true);
+    check("files: a subject unticked afterwards takes its files along", !wm(&c).contains("cgphys") && wm(&c).contains("cgfurth"), wm(&c));
+    let c2 = l2.carry(&lm, &b, picks(&l2, &none, true, 14_000_000));
+    let w2 = l2.wanted(&c2, true);
+    check("files: another list in between keeps them, and a new subject isn't ticked by itself", w2[at(&l2, "cgphys")] && !w2[at(&l2, "cgfurth")] && !w2[at(&l2, "cggiac")] && !w2[at(&l2, "cggeo")], show(&l2, &c2));
 
     // --- on a drive
     let own = f1[0].1.as_slice();
@@ -1526,7 +2155,7 @@ fn subject_checks(check: &mut dyn FnMut(&str, bool, String)) {
     let told = |root: &Path| fs::read_to_string(root.join(ANSWERS)).ok();
     let root = drive("life", mine);
     let r = go(&root, &l1, &t, true, 14_000_000, usize::MAX);
-    check("subjects: a first install sends what is ticked and the answers", r.is_ok() && cgps(&root) == "APPS CS DISC FURTH GIAC MATHS PHYS PYTHON" && told(&root) == l1.answers(&t) && safe(&root), format!("{r:?} {}", cgps(&root)));
+    check("subjects: a first install sends what is ticked and the answers", r.is_ok() && cgps(&root) == "APPS CS DISC FURTH GIAC MATHS PHYS PROB PYTHON" && told(&root) == l1.answers(&t) && safe(&root), format!("{r:?} {}", cgps(&root)));
     check("subjects: then it is up to date, giac's own mark and all", state(&root, &l1) == Home::Current("2.0.0".into()), format!("{:?}", state(&root, &l1)));
     // CG100+ reads the answers and deletes them.
     fs::remove_file(root.join(ANSWERS)).unwrap();
@@ -1537,7 +2166,7 @@ fn subject_checks(check: &mut dyn FnMut(&str, bool, String)) {
     set(&l1, &mut t3, "physics", false, None);
     set(&l1, &mut t3, "cgpython", false, None);
     let r = go(&root, &l1, &t3, !l1.same_subjects(&now(&root, &l1), &t3), 14_000_000, usize::MAX);
-    check("subjects: unticking takes the files off and tells CG100+; settings and own files stay", r.is_ok() && cgps(&root) == "APPS CS DISC FURTH GIAC MATHS" && told(&root).is_some_and(|s| !s.contains("physics") && s.contains("maths=edexcel")) && safe(&root), format!("{r:?} {}", cgps(&root)));
+    check("subjects: unticking takes the files off and tells CG100+; settings and own files stay", r.is_ok() && cgps(&root) == "APPS CS DISC FURTH GIAC MATHS PROB" && told(&root).is_some_and(|s| !s.contains("physics") && s.contains("maths=edexcel")) && safe(&root), format!("{r:?} {}", cgps(&root)));
     fs::remove_file(root.join(ANSWERS)).unwrap();
     let mut t4 = now(&root, &l1);
     set(&l1, &mut t4, "cgpython", true, None);
@@ -1550,16 +2179,16 @@ fn subject_checks(check: &mut dyn FnMut(&str, bool, String)) {
     let t5 = now(&root, &l2);
     check("subjects: a new one is offered at the update, not ticked", state(&root, &l2) == Home::Update(Some("2.0.0".into())) && asks(&l2, &on, true) && new == ["geography"] && !show(&l2, &t5).contains("geography"), format!("{new:?} {}", show(&l2, &t5)));
     let r = go(&root, &l2, &t5, !l2.same_subjects(&now(&root, &l2), &t5), 14_000_000, usize::MAX);
-    check("subjects: an update keeps the choice and leaves the calculator's own list alone", r.is_ok() && cgps(&root) == "APPS CS DISC FURTH GIAC MATHS PYTHON" && told(&root).is_none() && show(&l2, &now(&root, &l2)) == show(&l2, &t5) && safe(&root), format!("{r:?} {}", cgps(&root)));
+    check("subjects: an update keeps the choice and leaves the calculator's own list alone", r.is_ok() && cgps(&root) == "APPS CS DISC FURTH GIAC MATHS PROB PYTHON" && told(&root).is_none() && show(&l2, &now(&root, &l2)) == show(&l2, &t5) && safe(&root), format!("{r:?} {}", cgps(&root)));
     check("subjects: and it isn't offered again", !asks(&l2, &look(&root).plus, true), String::new());
 
     // --- other ways a calculator can come
     let by_hand: Vec<(&str, &[u8])> = f1.iter().filter(|f| !["CGPHYS.CGP", "CGGIAC.CGP"].contains(&f.0)).map(|(n, d)| (*n, d.as_slice())).collect();
     let root = drive("hand", &[mine, &by_hand].concat());
     let h = now(&root, &l1);
-    check("subjects: put on by hand: what is there is ticked, no board is guessed, and the page comes once for what is not", show(&l1, &h) == "maths=? further=? computing cgpython cgapps cggiac" && asks(&l1, &look(&root).plus, true) && state(&root, &l1) == Home::Current("2.0.0".into()), show(&l1, &h));
+    check("subjects: put on by hand: what is there is ticked, no board is guessed, and the page comes once for what is not", show(&l1, &h) == "maths=? further=? computing cgpython cgapps cggiac cgprob cglangvi" && asks(&l1, &look(&root).plus, true) && state(&root, &l1) == Home::Current("2.0.0".into()), show(&l1, &h));
     let r = go(&root, &l2, &now(&root, &l2), false, 14_000_000, usize::MAX);
-    check("subjects: updated from there: the boards stay unknown, CG100+ is told nothing", r.is_ok() && told(&root).is_none() && show(&l2, &now(&root, &l2)) == "maths=? further=? computing cgpython cgapps cggiac", show(&l2, &now(&root, &l2)));
+    check("subjects: updated from there: the boards stay unknown, CG100+ is told nothing", r.is_ok() && told(&root).is_none() && show(&l2, &now(&root, &l2)) == "maths=? further=? computing cgpython cgapps cggiac cgprob cglangvi", show(&l2, &now(&root, &l2)));
     let old_part = cgp("0000aaaa", 5_000, 3);
     let root = drive("sci", &[mine, &by_hand, &[("CGSCI.CGP", old_part.as_slice())]].concat());
     let r = go(&root, &l2, &now(&root, &l2), false, 14_000_000, usize::MAX);
@@ -1569,11 +2198,48 @@ fn subject_checks(check: &mut dyn FnMut(&str, bool, String)) {
     let mut l1k = l1.clone();
     l1k.known.push((payload::sha256_hex(&one), "1.0.2".into()));
     let root = drive("v102", &[mine, &[("mpm.bin", own), ("CGOS.g3a", &one)]].concat());
-    check("subjects: from 1.0.2 the question comes once", state(&root, &l1k) == Home::Update(Some("1.0.2".into())) && asks(&l1k, &look(&root).plus, true) && show(&l1k, &now(&root, &l1k)) == "maths=aqa cgpython cgapps cggiac", String::new());
+    check("subjects: from 1.0.2 the question comes once", state(&root, &l1k) == Home::Update(Some("1.0.2".into())) && asks(&l1k, &look(&root).plus, true) && show(&l1k, &now(&root, &l1k)) == "maths=aqa cgpython cgapps cggiac cgprob", String::new());
+
+    // --- chosen file by file
+    let root = drive("own", mine);
+    let mut e = now(&root, &lm);
+    lm.set_all(&mut e, true, true);
+    let r = go(&root, &lm, &e, true, 14_000_000, usize::MAX);
+    check("files: all of them go on", r.is_ok() && cgps(&root) == "APPS CS DISC FURTH GIAC LANGVI MATHS PHYS PROB PYTHON", format!("{r:?} {}", cgps(&root)));
+    let _ = fs::remove_file(root.join(ANSWERS));
+    let mut e = now(&root, &lm);
+    for id in ["cgmaths", "cgapps"] {
+        lm.set_file(&mut e, at(&lm, id), false, true);
+    }
+    let r = go(&root, &lm, &e, !lm.same_subjects(&now(&root, &lm), &e), 14_000_000, usize::MAX);
+    check("files: what is unticked comes off, with what needs it; nothing else does", r.is_ok() && cgps(&root) == "CS DISC LANGVI PHYS PROB PYTHON" && safe(&root), format!("{r:?} {}", cgps(&root)));
+    let _ = fs::remove_file(root.join(ANSWERS));
+    check("files: a file left out is no fault, and the page shows the choice again", state(&root, &lm) == Home::Current("2.0.0".into()) && wm(&now(&root, &lm)) == wm(&e) && !changes(&plan(&lm, &now(&root, &lm), &look(&root).plus, true, false), &look(&root).plus), format!("{:?} {}", state(&root, &lm), wm(&now(&root, &lm))));
+    let lm2 = parse_list(&t2.replace(r#""needed":true"#, r#""must":false,"needed":true"#).replacen(r#""must":false"#, r#""must":true"#, 1)).expect("a later list with must");
+    let mut cuts = 0;
+    let mut bad = vec![];
+    loop {
+        let root = drive("own-pull", mine);
+        go(&root, &lm, &e, true, 14_000_000, usize::MAX).expect("goes on");
+        let _ = fs::remove_file(root.join(ANSWERS));
+        let up = now(&root, &lm2);
+        if go(&root, &lm2, &up, false, 14_000_000, cuts).is_ok() {
+            check("files: an update keeps the choice, and what's new in it isn't a subject by itself", cgps(&root) == "CS DISC LANGVI PHYS PROB PYTHON" && state(&root, &lm2) == Home::Current("2.1.0".into()) && safe(&root), cgps(&root));
+            break;
+        }
+        if cuts > 0 {
+            let r = go(&root, &lm2, &now(&root, &lm2), false, 14_000_000, usize::MAX);
+            if r.is_err() || cgps(&root) != "CS DISC LANGVI PHYS PROB PYTHON" || state(&root, &lm2) != Home::Current("2.1.0".into()) {
+                bad.push(format!("step {cuts}: {r:?} {}", cgps(&root)));
+            }
+        }
+        cuts += 1;
+    }
+    check("files: cable out at each step of that update: one press mends it, with the same files", cuts > 5 && bad.is_empty(), format!("{cuts} places {bad:?}"));
 
     // --- 4.7 MB: what doesn't fit is refused before anything changes
     let stock = apps::look_sized(&drive("small", mine), 1_800_000, STOCK_BYTES);
-    let all = Ticks { on: vec![true; l1.rows().len()], board: vec![Some(0); l1.rows().len()] };
+    let all = Ticks { on: vec![true; l1.rows().len()], board: vec![Some(0); l1.rows().len()], files: None };
     let p = plan(&l1, &all, &stock.plus, false, true);
     check("subjects: 4.7 MB: all of it is counted before copying, without what is for 15 MB", p.more > 1_800_000 && !p.want.iter().any(|f| f.name == "CGGIAC.CGP"), format!("{}", p.more));
 
@@ -1668,7 +2334,8 @@ fn selfupdate_checks(check: &mut dyn FnMut(&str, bool, String)) {
         notes == Some(Json::Str("café 🔓 \"q\" / é".into())),
         format!("{notes:?}"),
     );
-    check("self-update: this build's platform key", parse_latest(&good, crate::update::PLATFORM).is_some(), crate::update::PLATFORM.into());
+    // (nothing is published for a Mac: it is never offered another system's file)
+    check("self-update: this build's platform key", parse_latest(&good, crate::update::PLATFORM).is_some() == cfg!(any(target_os = "linux", windows)), crate::update::PLATFORM.into());
     let swap = |a: &str, b: &str| good.replacen(a, b, 1);
     let rejects = [
         ("no entry for the platform", parse_latest(&good, "mac-arm64")),

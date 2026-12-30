@@ -13,10 +13,10 @@ use std::time::Duration;
 pub struct One {
     #[cfg(target_os = "linux")]
     _sock: Option<std::os::unix::net::UnixListener>,
+    #[cfg(target_os = "macos")]
+    _file: Option<std::fs::File>,
     #[cfg(windows)]
     h: windows_sys::Win32::Foundation::HANDLE,
-    #[cfg(not(any(target_os = "linux", windows)))]
-    _file: std::fs::File,
 }
 
 /// None: another Casio Unlocked on this computer is in the middle of a job. Two of them on one calculator mix their
@@ -36,11 +36,28 @@ pub fn one() -> Option<One> {
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+/// A Mac has no abstract sockets: a lock on a file every user can open, let go of when the process ends. The file stays.
+#[cfg(target_os = "macos")]
 pub fn one() -> Option<One> {
-    let f = std::fs::File::create(std::env::temp_dir().join("casio-unlocked-flash.lock")).ok()?;
-    f.try_lock().ok()?;
-    Some(One { _file: f })
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o666).custom_flags(libc::O_NOFOLLOW).open("/private/tmp/casio-unlocked-flash.lock");
+    match f {
+        Ok(f) => {
+            // Left by one user, locked by the next (the app with permission is root).
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o666));
+            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Some(One { _file: Some(f) });
+            }
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                return None;
+            }
+            log::line(&format!("no lock against a second copy: {e}"));
+        }
+        Err(e) => log::line(&format!("no lock against a second copy: {e}")),
+    }
+    Some(One { _file: None })
 }
 
 #[cfg(windows)]
@@ -74,7 +91,7 @@ impl Drop for One {
 
 /// The computer doesn't go to sleep by itself while this lives.
 pub struct Awake {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     child: Option<std::process::Child>,
 }
 
@@ -98,11 +115,31 @@ pub fn awake() -> Awake {
     Awake { child: child.ok() }
 }
 
-#[cfg(target_os = "linux")]
+/// Mac: caffeinate, until this is dropped or the process dies (-w).
+#[cfg(target_os = "macos")]
+pub fn awake() -> Awake {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let child = Command::new("/usr/bin/caffeinate")
+        .args(["-i", "-s", "-w", &std::process::id().to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn();
+    if let Err(e) = &child {
+        log::line(&format!("can't keep the computer awake: {e}"));
+    }
+    Awake { child: child.ok() }
+}
+
+#[cfg(unix)]
 impl Drop for Awake {
     fn drop(&mut self) {
         if let Some(mut c) = self.child.take() {
             drop(c.stdin.take());
+            #[cfg(target_os = "macos")]
+            let _ = c.kill();
             let _ = c.wait();
         }
     }
@@ -112,11 +149,6 @@ impl Drop for Awake {
 pub fn awake() -> Awake {
     use windows_sys::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
     unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
-    Awake {}
-}
-
-#[cfg(not(any(target_os = "linux", windows)))]
-pub fn awake() -> Awake {
     Awake {}
 }
 

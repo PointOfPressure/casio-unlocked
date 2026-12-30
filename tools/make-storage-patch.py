@@ -7,6 +7,8 @@ translation layer PHYS physical / LOG logical blocks (142 / 119 = 15 MB, 23 spar
 - FTL block counts (physical via mov #PHYS/2 + shll, logical) and the file system driver's sector bound;
 - the flash layer's read / address / write / erase bounds moved to the end of the 32 MB chip (0x1380000:
   above it the flash mirrors back onto the bootcode), negative offsets refused;
+- the OS's own whole-storage erase (Initialize All) covers all PHYS blocks. It stopped after stock's 61, which
+  left old data in the other blocks, and the storage then took no files;
 - the storage driver's heap moved from 0x8C0A1C64 (57,336 B) to the bottom of the OS main stack, 128 KiB,
   with the stack floor raised to match (peak stack use measured at ~21 KB);
 - USB mass storage: multi-chunk READ/WRITE reported the last 4 KiB chunk's residue in the final CSW, so
@@ -36,6 +38,10 @@ P = [  # (offset, old bytes, new bytes, what)
     (0x73954C, bytes.fromhex('61f26243e67a321c'), bytes.fromhex('6243325ce64e4608'), 'flash write bound: r2=off+len (r5=len), r6=78<<2 then shll16 = 0x1380000'),
     (0x7397B6, b'\x00\x00', b'\x00\x9c', 'literal 156 in the pool padding (erase bound = end of chip)'),
     (0x739612, b'\xe2\x3d', b'\x92\xd0', 'flash erase: block < 156 (mov.w literal)'),
+    # mov #imm is a signed byte, so 142 can't be loaded in one go: half of it goes in the empty delay slot of a call
+    # just before (r10 is saved across calls), and the old constant's place doubles it.
+    (0x1F62E0, b'\x00\x09', bytes([0xea, PHYS // 2]), 'whole-storage erase: mov #%d,r10 in an empty delay slot' % (PHYS // 2)),
+    (0x1F62EC, b'\xea\x3d', b'\x4a\x00', 'whole-storage erase: shll r10 -> %d blocks (was mov #61,r10)' % PHYS),
     (0x4E5708, bytes.fromhex('8c0e3000'), bytes.fromhex('8c104000'), 'OS main stack floor 0x8C0E3000 -> 0x8C104000'),
     (0x2D9698, bytes.fromhex('8c0a1c64'), bytes.fromhex('8c0e3000'), 'storage heap base -> 0x8C0E3000'),
     (0x2D969C, bytes.fromhex('0000dff8'), bytes.fromhex('0001fff0'), 'storage heap size 57,336 -> 131,056'),

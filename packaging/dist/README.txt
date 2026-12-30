@@ -10,7 +10,7 @@ Add CG100+: for a calculator that has the add-in menu but not CG100+.
 Repair: when an update was cut off. One press puts it right.
 Your subjects: what you study, with the exam board for each. Add or remove subjects at any time.
 Games and more:
-Games and apps: DOOM, Bad Apple, emulators and more, copied to a calculator that has the menu.
+Games and apps: DOOM, Bad Apple, emulators, eActivity and more, copied to a calculator that has the menu.
 Discord: help, questions and new versions. It opens in your browser.
 Add files: puts your notes (.txt, .md), tables (.csv), pictures (.png, .jpg) and PDFs in CG100+ > Database > My files.
 Storage size: 15 MB or 4.7 MB.

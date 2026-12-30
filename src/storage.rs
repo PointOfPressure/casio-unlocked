@@ -13,8 +13,10 @@ pub struct Drive {
     pub size: u64,
 }
 
+#[cfg(not(target_os = "macos"))]
 const MIN: u64 = 3_000_000;
 // Storage-unlocked calcs have a bigger drive (8.4 MB seen); the CASIO vendor id check keeps USB sticks out.
+#[cfg(not(target_os = "macos"))]
 const MAX: u64 = 16_000_000;
 
 pub struct Copy {
@@ -410,15 +412,15 @@ mod imp {
 #[cfg(windows)]
 #[path = "storage_win.rs"]
 mod imp;
+#[cfg(target_os = "macos")]
+#[path = "storage_mac.rs"]
+mod imp;
 
 /// Windows: the copy is read back through the file system (after FlushFileBuffers); no remount.
 #[cfg(windows)]
 use imp::mount as again;
 #[cfg(not(windows))]
 use imp::reread as again;
-
-#[cfg(not(any(target_os = "linux", windows)))]
-use crate::noport as imp;
 
 pub use imp::sync_dir;
 #[cfg(all(windows, feature = "fake-drive"))]

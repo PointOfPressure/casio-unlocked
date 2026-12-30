@@ -103,6 +103,11 @@ struct Page([u8; IO]);
 
 fn read_by(open: &fs::OpenOptions, p: &Path) -> io::Result<Vec<u8>> {
     let mut f = open.open(p)?;
+    // (a Mac's word for reading past the cache; it has no such flag for opening)
+    #[cfg(target_os = "macos")]
+    unsafe {
+        libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&f), libc::F_NOCACHE, 1)
+    };
     let mut page = Box::new(Page([0; IO]));
     let mut out = vec![];
     loop {

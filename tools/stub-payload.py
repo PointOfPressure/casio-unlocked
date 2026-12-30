@@ -9,7 +9,7 @@ Nothing in it is CASIO's or anybody's app: each file is a pattern of bytes with 
 (size, version text, model ID, checksum, the ten bytes of the storage setting, an add-in's header). The build knows it
 (payload/STANDIN, build.rs): it refuses to open a real calculator or its drive, so these files can't end up on one.
 For a real build use tools/pack-payload.sh (README.md)."""
-import hashlib, json, os, struct, subprocess, sys
+import hashlib, importlib.util, json, os, struct, subprocess, sys
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 SAYS = b"MADE-UP FILE of tools/stub-payload.py, NOT CASIO'S, NOT AN APP. "
@@ -21,6 +21,8 @@ APPS = {"CGDoom.g3a": 276376, "DOOM1.WAD": 258117, "BadApple.g3a": 69724, "BADAP
         "Abyss.g3a": 230064, "ABYSS.DAT": 97596, "Pips.g3a": 282252, "Duet.g3a": 152072, "Maverick.g3a": 138244, "MOMENTO.g3a": 170756,
         "DCGE.g3a": 100408, "ProtoMin.g3a": 107060}
 PARTS = {"CGOS.g3a": 2012064, "CGPYTHON.CGP": 209000, "CGMATHS.CGP": 899468, "CGFURTH.CGP": 471656, "CGGIAC.CGP": 3134688, "CGGCSE.CGP": 229412}
+EACT = {"EACT.g3a": 1805864, "CGEACT.CGP": 2474836}      # eActivity: an add-in and a part of its own
+bare = lambda name: name.removeprefix(".")              # the parts are .CG*.CGP; before 29 Dec 2026 there was no dot
 LOADER, FLASHER = 13856, 0x1077F
 
 
@@ -131,7 +133,7 @@ def cgplus():
     for p in json.load(open(ROOT + "/packaging/cgplus/built-in.json", encoding="utf-8"))["parts"]:
         for f in p["files"]:
             n = f["name"]
-            size = PARTS.get(n, 620000 if n.startswith("CGLANG") else 90000)
+            size = PARTS.get(bare(n), 620000 if bare(n).startswith("CGLANG") else 90000)
             out[f["from"]] = addin(n, size, b"CGSET:" + f["build"].encode()) if n.endswith(".g3a") else part(n, size, f["build"])
     return out
 
@@ -139,6 +141,27 @@ def cgplus():
 def old():
     """What a calculator from before 2.0.0 has: its loader, and the two kinds of CG100+ 1.0.2."""
     return {"mpm.bin": plain("old mpm.bin", 8512), "CGOS.g3a": addin("old CGOS.g3a", 1500000), "CGOS-giac.g3a": addin("old giac", 4700000)}
+
+
+def eact():
+    """The name of eActivity's part: with a dot when CG100+'s have one."""
+    rows = json.load(open(ROOT + "/packaging/cgplus/built-in.json", encoding="utf-8"))["parts"]
+    return ("." if any(f["name"].startswith(".") for p in rows for f in p["files"]) else "") + "CGEACT.CGP"
+
+
+def notes():
+    """The pages for eActivity (tools/pack-notes.py): made-up ones in folders like the real ones."""
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location("pack_notes", ROOT + "/tools/pack-notes.py")
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    out = {"NOTES/TITLE.TXT": b"Notes\n", "NOTES/EVERYKIN.G4E": plain("EVERYKIN", 700)}
+    for n, (folder, title, pages) in enumerate([("CHEM", "Chemistry", 9), ("CPPVI", "C++ Vi\u1ec7t", 6), ("CPPVI/01CPPBAS", "C\u01a1 b\u1ea3n", 12),
+                                               ("NOTES/FURTHER", "Further Maths", 90), ("NOTES/MATHS", "A-level Maths", 40)]):
+        out[folder + "/TITLE.TXT"] = title.encode() + b"\n"
+        for k in range(pages):
+            out[f"{folder}/{k + 1:02}PAGE.G4E"] = plain(f"{folder} {k}", 300 + (k * 977 + n * 131) % 6000)
+    return tool.pack(out)
 
 
 def payload():
@@ -153,17 +176,20 @@ def payload():
     cu875 = hooked(stock875, v200, [(0x33F690, 12), (0x1D295C, 4), (0x238B2C, 4), (0x33F038, 4), (0x73D57, 1), (0x6B50A7, 1), (0x251DF4, 16), (0xB00000, 0x200)])
     big = bytearray(cu876)
     big[0x3AEF02:0x3AEF0C] = BIG
-    for i in range(0x739000, 0x739000 + 63):    # as many bytes as tools/make-storage-patch.py changes
+    for i in range(0x739000, 0x739000 + 67):    # as many bytes as tools/make-storage-patch.py changes
         big[i] ^= 0x55
     summed(big, v220)
     as875 = lambda d: d[:ID_AT] + b"875\0\0U" + d[ID_AT + 6:]
     files = {"flasher-bfd.bin": plain("flasher", FLASHER), "os-pair.bin": cu876 + cu875,
              "menu-876.bin": plain("mpm.bin", LOADER), "menu-875.bin": plain("mpm.bin", LOADER),
              **{n: addin(n, s) if n.endswith(".g3a") else plain(n, s) for n, s in APPS.items()},
+             "EACT.g3a": addin("EACT.g3a", EACT["EACT.g3a"], b"CGSET:0eac7000"), eact(): part("CGEACT.CGP", EACT["CGEACT.CGP"], "0eac7000"),
+             "NOTES.BIN": notes(),
              "os-2.20-stock-876.bin.patch": patch(cu876, stock876), "os-2.00-stock-875.bin.patch": patch(cu875, stock875),
              "os-2.20-cu-875.bin.patch": patch(cu876, as875(cu876)), "os-2.20-cu-876-storage.bin.patch": patch(cu876, big), **cgplus()}
     whole = {"os-2.20-cu-876.bin": cu876, "os-2.00-cu-875.bin": cu875, "os-2.20-stock-876.bin": stock876, "os-2.00-stock-875.bin": stock875,
-             "os-2.20-cu-875.bin": as875(cu876), "os-2.20-stock-875.bin": as875(stock876), "os-2.20-cu-876-storage.bin": big}
+             "os-2.20-cu-875.bin": as875(cu876), "os-2.20-stock-875.bin": as875(stock876), "os-2.20-cu-876-storage.bin": big,
+             "os-2.20-cu-875-storage.bin": as875(big)}
     os.makedirs(to, exist_ok=True)
     def put(name, d):
         with open(to + "/" + name, "wb") as f:
@@ -187,20 +213,20 @@ def build(to):
             f.write(d)
     rows = json.load(open(ROOT + "/packaging/cgplus/built-in.json", encoding="utf-8"))
     core, parts = rows["parts"][0], rows["parts"][1:]
-    name = lambda i: i.upper() + ".CGP"
+    ids = {p["id"]: p["files"][0]["name"] for p in rows["parts"]}
     file = lambda n: {"file": n, "size": len(made[n]), "sha256": sha(made[n])}
     mark = core["files"][0]["build"]
     out = []
     for p in parts:
         f = p["files"][0]
-        q = {**file(f["name"]), "title": p["title"], "about": p["about"], "required": p["needed"], "default": p["on"], "needs": [name(n) for n in p.get("needs", [])]}
+        q = {**file(f["name"]), "title": p["title"], "about": p["about"], "required": p["needed"], "default": p["on"], "needs": [ids[n] for n in p.get("needs", [])]}
         if f["build"] != mark:
             q["mark"] = f["build"]
         if f.get("storage"):
             q["storage"] = "15 MB"
-        if f["name"].startswith("CGLANG"):
-            q.update(language=f["name"][6:8].lower(), title=p["title"].removeprefix("CG100+ in "))
-        if p.get("subject") and f["name"] != "CGGIAC.CGP":
+        if bare(f["name"]).startswith("CGLANG"):
+            q.update(language=bare(f["name"])[6:8].lower(), title=p["title"].removeprefix("CG100+ in "))
+        if p.get("subject") and bare(f["name"]) != "CGGIAC.CGP":
             q.update({k: p[k] for k in ("subject", "level", "boards")})
         out.append(q)
     with open(to + "/parts.json", "w") as f:

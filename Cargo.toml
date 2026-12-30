@@ -25,6 +25,11 @@ hayro = "0.10"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+rusb = { version = "0.9", features = ["vendored"] }   # libusb inside the app: other Macs have none
+# Shaders made when the app starts, so no Metal tools are needed to build it.
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
@@ -39,10 +44,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_Storage_IscsiDisc",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-# macOS (src/noport.rs: it builds and runs its tests, no more): shaders made when the app starts, so no Metal tools are needed.
-[target.'cfg(target_os = "macos")'.dependencies]
-gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
 
 [build-dependencies]
 embed-resource = "3"

@@ -60,6 +60,8 @@ pub struct Part {
     pub about: String,
     /// Always on, no tick.
     pub needed: bool,
+    /// Not even the page with every file has a tick for it: CG100+ is no use without it.
+    pub must: bool,
     /// Ticked for someone who hasn't chosen.
     pub on: bool,
     /// Ids of parts that must be there too.
@@ -89,6 +91,8 @@ pub struct Ticks {
     pub on: Vec<bool>,
     /// Which of the row's boards. None: this app can't know (CG100+ was put on by hand), so nobody is told a guess.
     pub board: Vec<Option<usize>>,
+    /// One for each of List::parts, when the person chose file by file. None: the files follow from the ticks.
+    pub files: Option<Vec<bool>>,
 }
 
 /// When this CG100+ can't run under the OS that is on the calculator.
@@ -123,8 +127,23 @@ pub enum Bad {
     Damaged(&'static str),
 }
 
+/// A part file's name: CG*.CGP, or .CG*.CGP (the dot hides it on the calculator, since 29 Dec 2026; the lists from
+/// before have none). Gives it without the dot.
+fn part_name(name: &str) -> Option<&str> {
+    let n = name.strip_prefix('.').unwrap_or(name);
+    let up = n.to_ascii_uppercase();
+    (up.starts_with("CG") && up.ends_with(".CGP") && !n.contains('/')).then_some(n)
+}
+
+/// The same part file under its other name: with the dot for one without, and back.
+pub fn other_name(name: &str) -> Option<String> {
+    part_name(name).map(|n| if n.len() < name.len() { n.to_string() } else { format!(".{n}") })
+}
+
 /// A name this app may write on the drive: 8.3, one folder deep at most, and never the person's own files.
+/// A dot in front only for a part file.
 pub fn legal(name: &str) -> bool {
+    let name = part_name(name).unwrap_or(name);
     let part = |p: &str| {
         let (stem, ext) = p.split_once('.').unwrap_or((p, ""));
         let ok = |s: &str, n: usize| s.len() <= n && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-$~".contains(&b));
@@ -197,7 +216,7 @@ pub fn parse_list(text: &str) -> Result<List, Bad> {
         if fs.is_empty() || parts.iter().any(|q: &Part| q.id == id) {
             return Err(D("a part"));
         }
-        parts.push(Part { id, title, about: text(&p, "about").unwrap_or_default(), needed: yes(&p, "needed"), on: yes(&p, "on"), needs: arr(&p, "needs").iter().filter_map(|n| n.str().map(str::to_string)).collect(), subject, files: fs });
+        parts.push(Part { id, title, about: text(&p, "about").unwrap_or_default(), needed: yes(&p, "needed"), must: p.get("must").map_or(yes(&p, "needed"), |_| yes(&p, "must")), on: yes(&p, "on"), needs: arr(&p, "needs").iter().filter_map(|n| n.str().map(str::to_string)).collect(), subject, files: fs });
     }
     if parts.iter().any(|p| p.needs.iter().any(|n| !parts.iter().any(|q| q.id == *n))) {
         return Err(D("a part that needs one that isn't there"));
@@ -236,7 +255,7 @@ pub fn parse_list(text: &str) -> Result<List, Bad> {
     // Every subject with its longest board has to fit in the answers' file.
     let rows = list.rows();
     let longest = |r: &Row| (0..r.boards.len()).max_by_key(|b| r.boards[*b].len());
-    if list.answers(&Ticks { on: vec![true; rows.len()], board: rows.iter().map(longest).collect() }).is_some_and(|a| a.len() > ANSWERS_MAX) {
+    if list.answers(&Ticks { on: vec![true; rows.len()], board: rows.iter().map(longest).collect(), files: None }).is_some_and(|a| a.len() > ANSWERS_MAX) {
         return Err(D("too many subjects"));
     }
     Ok(list)
@@ -262,8 +281,11 @@ impl List {
     }
     /// The parts these ticks put on the calculator, with what they need.
     pub fn wanted(&self, t: &Ticks, big: bool) -> Vec<bool> {
-        let mut out: Vec<bool> = self.parts.iter().map(|p| p.needed).collect();
-        for (r, _) in self.rows().iter().zip(&t.on).filter(|(_, on)| **on) {
+        let mut out: Vec<bool> = match &t.files {
+            Some(f) => self.locked().iter().zip(f).map(|(l, f)| *l || *f).collect(),
+            None => self.parts.iter().map(|p| p.needed).collect(),
+        };
+        for (r, _) in self.rows().iter().zip(&t.on).filter(|(_, on)| **on && t.files.is_none()) {
             r.parts.iter().for_each(|i| out[*i] = true);
         }
         self.with_needs(&mut out);
@@ -272,6 +294,60 @@ impl List {
     fn with_needs(&self, on: &mut [bool]) {
         while let Some(k) = (0..on.len()).find(|k| !on[*k] && self.parts.iter().zip(on.iter()).any(|(p, on)| *on && p.needs.contains(&self.parts[*k].id))) {
             on[k] = true;
+        }
+    }
+    /// Parts no page can leave out: "must", and what those need.
+    pub fn locked(&self) -> Vec<bool> {
+        let mut out: Vec<bool> = self.parts.iter().map(|p| p.must).collect();
+        self.with_needs(&mut out);
+        out
+    }
+    /// A tick on the subjects' page.
+    pub fn set_row(&self, t: &mut Ticks, i: usize, on: bool, big: bool) {
+        t.on[i] = on;
+        let Some(f) = &mut t.files else { return };
+        let r = &self.rows()[i];
+        if on {
+            r.parts.iter().for_each(|k| f[*k] = true);
+            self.with_needs(f);
+        } else {
+            // A file that another one needs stays, as does one that is always sent.
+            for k in r.parts.iter().copied().filter(|k| !self.parts[*k].needed) {
+                f[k] = (0..f.len()).any(|j| f[j] && !r.parts.contains(&j) && self.parts[j].needs.contains(&self.parts[k].id));
+            }
+        }
+        self.settle(t, big);
+    }
+    /// A tick on the page with every file: it brings the files it needs. Without it goes what needs it.
+    pub fn set_file(&self, t: &mut Ticks, k: usize, on: bool, big: bool) {
+        let (mut f, locked) = (self.wanted(t, big), self.locked());
+        f[k] = on || locked[k];
+        if on {
+            self.with_needs(&mut f);
+        } else {
+            while let Some(j) = (0..f.len()).find(|j| f[*j] && !locked[*j] && self.parts[*j].needs.iter().any(|n| (0..f.len()).any(|k| !f[k] && self.parts[k].id == *n))) {
+                f[j] = false;
+            }
+        }
+        // A subject is taken with its first file, and left with its last.
+        for (i, r) in self.rows().iter().enumerate() {
+            t.on[i] = if on && r.parts.contains(&k) { true } else { t.on[i] && r.parts.iter().any(|p| f[*p]) };
+        }
+        t.files = Some(f);
+        self.settle(t, big);
+    }
+    pub fn set_all(&self, t: &mut Ticks, on: bool, big: bool) {
+        let locked = self.locked();
+        for (i, r) in self.rows().iter().enumerate() {
+            t.on[i] = self.row_offered(r, big) && r.parts.iter().any(|k| on || locked[*k]);
+        }
+        t.files = Some(locked.iter().map(|l| on || *l).collect());
+        self.settle(t, big);
+    }
+    /// The files the ticks bring anyway are no choice of their own.
+    fn settle(&self, t: &mut Ticks, big: bool) {
+        if self.wanted(t, big) == self.wanted(&Ticks { files: None, ..t.clone() }, big) {
+            t.files = None;
         }
     }
     /// What a tick brings along, beside what is always sent.
@@ -318,6 +394,11 @@ impl List {
                 }
             }
         }
+        // (both storages have a file of every part but those for 15 MB, and "wanted" leaves these out)
+        out.files = t.files.as_ref().map(|f| {
+            let usual = self.wanted(&Ticks { files: None, ..out.clone() }, true);
+            self.parts.iter().zip(usual).map(|(p, u)| from.parts.iter().position(|o| o.id == p.id).map_or(u, |k| f[k])).collect()
+        });
         out
     }
     /// A part's files for this storage.
@@ -520,6 +601,8 @@ pub struct Record {
     pub tell: bool,
     /// Our files.
     pub files: Vec<String>,
+    /// Chosen file by file: (a part's id, taken) of every part offered then. Empty: the files follow from the ticks.
+    pub own: Vec<(String, bool)>,
 }
 
 impl Record {
@@ -537,6 +620,9 @@ impl Record {
         }
         if self.tell && self.writing {
             s += "tell subjects\r\n";
+        }
+        for (id, on) in &self.own {
+            s += &format!("{} {id}\r\n", if *on { "with" } else { "without" });
         }
         for f in &self.files {
             s += &format!("file {f}\r\n");
@@ -558,6 +644,7 @@ impl Record {
                 }
                 Some(("leave", id)) => r.subjects.push((id.into(), None)),
                 Some(("tell", _)) => r.tell = true,
+                Some((s @ ("with" | "without"), id)) => r.own.push((id.into(), s == "with")),
                 Some(("file", f)) if legal(f) => r.files.push(f.into()),
                 _ => {}
             }
@@ -569,7 +656,7 @@ impl Record {
 impl Record {
     /// It holds choices.
     fn chosen(&self) -> bool {
-        !self.parts.is_empty() || !self.subjects.is_empty()
+        !self.parts.is_empty() || !self.subjects.is_empty() || !self.own.is_empty()
     }
 }
 
@@ -602,6 +689,21 @@ pub struct OnCalc {
     pub parts: Vec<(String, String, bool)>,
     /// Every file on the drive: (name, size).
     pub files: Vec<(String, u64)>,
+    /// Our Science add-in, under either name it had (SCIENCE).
+    pub science: Vec<String>,
+}
+
+/// The Vietnamese school pages were an add-in of their own for a while, under these names. Now they are CG100+'s part VIET.
+const SCIENCE: [&str; 2] = ["Science.g3a", ".CGVNSCI.g3a"];
+const VIET: &str = "CGVN.CGP";
+
+/// Prob Sim's own part, for some days. Now it is in CASIO, the part with Casio's apps.
+const PROB: &str = ".CGPROB.CGP";
+const CASIO: &str = "CGCASIO.CGP";
+
+/// Is it ours, and not another add-in called Science? Ours have a build id.
+fn our_science(d: &[u8]) -> bool {
+    whole_addin(d) && d[0x40..0x48] == *b"Science\0" && d.windows(8).any(|w| w == b"CGBUILD:")
 }
 
 pub fn whole_addin(d: &[u8]) -> bool {
@@ -616,20 +718,25 @@ pub fn read_calc(root: &Path, core: Option<&[u8]>, loader: Option<&[u8]>) -> OnC
         let _ = fs::File::open(root.join(name)).and_then(|f| f.take(0x60).read_to_end(&mut h));
         h
     };
-    let cgp = files.iter().filter(|e| e.name.to_ascii_uppercase().ends_with(".CGP"));
+    let cgp = files.iter().filter(|e| e.name.to_ascii_uppercase().ends_with(".CGP") && !eact_part(&e.name));
     OnCalc {
         set: core.and_then(core_set),
         parts: cgp.filter_map(|e| part_head(&head(&e.name), e.size).map(|(s, w)| (e.name.clone(), s, w))).collect(),
         core: core.map(|d| (payload::sha256_hex(d), whole_addin(d))),
         record: files::read_drive(&root.join(RECORD)).ok().map(|d| Record::parse(&String::from_utf8_lossy(&d))),
         loader: loader.map(payload::sha256_hex),
+        science: SCIENCE.iter().filter(|n| files::read_drive(&root.join(n)).is_ok_and(|d| our_science(&d))).map(|n| n.to_string()).collect(),
         files: files.into_iter().map(|e| (e.name, e.size)).collect(),
     }
 }
 
 impl OnCalc {
-    fn size(&self, name: &str) -> Option<u64> {
+    pub fn size(&self, name: &str) -> Option<u64> {
         self.files.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|f| f.1)
+    }
+    /// It's there, under this name or its other one.
+    fn there(&self, name: &str) -> bool {
+        self.size(name).is_some() || other_name(name).is_some_and(|o| self.size(&o).is_some())
     }
     fn has(&self, f: &PFile) -> bool {
         if f.name == LOADER {
@@ -641,9 +748,11 @@ impl OnCalc {
     }
     /// A part cut short, or of another build than the core: CG100+ won't run it.
     /// (A part with a mark of its own instead of a set id fits every core: giac.)
-    fn odd_part(&self) -> bool {
+    /// Dotted files that aren't CG100+'s don't count: nothing here would take them away.
+    fn odd_part(&self, list: &List) -> bool {
+        let ours = ours(list, self);
         let set = |s: &str| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit());
-        self.set.as_ref().is_some_and(|s| self.parts.iter().any(|p| !p.2 || (set(&p.1) && p.1 != *s)))
+        self.set.as_ref().is_some_and(|s| self.parts.iter().filter(|p| !p.0.starts_with('.') || ours.contains(&p.0)).any(|p| !p.2 || (set(&p.1) && p.1 != *s)))
     }
     /// Nobody has chosen anything for it yet: no CG100+, or one from before there were subjects.
     pub fn fresh(&self) -> bool {
@@ -662,10 +771,10 @@ impl OnCalc {
 pub fn picks(list: &List, on: &OnCalc, big: bool, room: u64) -> Ticks {
     let rows = list.rows();
     let rec = on.record.as_ref().filter(|r| r.chosen());
-    let there = |r: &Row| r.parts.iter().any(|i| list.files_of(*i, big).iter().any(|f| on.size(&f.name).is_some()));
+    let there = |r: &Row| r.parts.iter().any(|i| list.files_of(*i, big).iter().any(|f| on.there(&f.name)));
     let usual = rows.iter().position(|r| r.subject && r.always).or_else(|| rows.iter().position(|r| r.subject));
     let first = |r: &Row| (!r.boards.is_empty()).then_some(0);
-    let mut t = Ticks { on: vec![false; rows.len()], board: rows.iter().map(first).collect() };
+    let mut t = Ticks { on: vec![false; rows.len()], board: rows.iter().map(first).collect(), files: None };
     for (i, r) in rows.iter().enumerate().filter(|(_, r)| list.row_offered(r, big)) {
         t.on[i] = match rec {
             Some(k) if r.subject => match k.subjects.iter().find(|s| s.0 == r.id) {
@@ -696,6 +805,12 @@ pub fn picks(list: &List, on: &OnCalc, big: bool, room: u64) -> Ticks {
             t.on[i] = list.takes(&t, big) <= room;
         }
     }
+    // Chosen file by file: what a later version brings is as its ticks say.
+    if let Some(k) = rec.filter(|r| !r.own.is_empty()) {
+        let usual = list.wanted(&t, big);
+        t.files = Some(list.parts.iter().zip(usual).map(|(p, u)| k.own.iter().find(|o| o.0 == p.id).map_or(u, |o| o.1)).collect());
+        list.settle(&mut t, big);
+    }
     t
 }
 
@@ -705,7 +820,7 @@ pub fn new_rows(list: &List, on: &OnCalc, big: bool) -> Vec<usize> {
     if on.fresh() {
         return vec![];
     }
-    let there = |r: &Row| r.parts.iter().any(|i| list.files_of(*i, big).iter().any(|f| on.size(&f.name).is_some()));
+    let there = |r: &Row| r.parts.iter().any(|i| list.files_of(*i, big).iter().any(|f| on.there(&f.name)));
     let rec = on.record.as_ref().filter(|r| r.chosen());
     let known = |r: &Row| match rec {
         None => there(r),
@@ -734,11 +849,22 @@ fn ours(list: &List, on: &OnCalc) -> Vec<String> {
     let mut v: Vec<String> = vec![];
     let rec = on.record.iter().flat_map(|r| r.files.iter().cloned());
     // A part file no list names any more (CGSCI.CGP of the test builds) is still CG100+'s.
+    // One with a dot only when the list or the record names it.
     let odd = on.parts.iter().map(|p| p.0.clone()).filter(|n| n.to_ascii_uppercase().starts_with("CG") && legal(n));
-    for n in list.parts.iter().flat_map(|p| p.files.iter().map(|f| f.name.clone())).chain(rec).chain(odd) {
-        if !v.iter().any(|x| x.eq_ignore_ascii_case(&n)) {
+    // Each under both its names: a list with dots takes the place of one without, and back.
+    let named = list.parts.iter().flat_map(|p| p.files.iter().map(|f| f.name.clone())).chain(rec);
+    for n in named.flat_map(|n| [other_name(&n), Some(n)]).flatten().chain(odd) {
+        if !eact_part(&n) && !v.iter().any(|x| x.eq_ignore_ascii_case(&n)) {
             v.push(n);
         }
+    }
+    // A list with the Vietnamese pages takes the place of the add-in that had them, one with Casio's apps that of Prob Sim's part.
+    let has = |part: &str| list.parts.iter().flat_map(|p| &p.files).any(|f| part_name(&f.name) == Some(part));
+    if has(VIET) {
+        v.extend(on.science.iter().cloned());
+    }
+    if has(CASIO) && !v.iter().any(|n| n == PROB) && on.parts.iter().any(|p| p.0 == PROB && !p.1.is_empty()) {
+        v.push(PROB.into());
     }
     v
 }
@@ -762,6 +888,11 @@ impl Plan {
     pub fn files(&self) -> Vec<PFile> {
         self.want.iter().filter(|f| f.name != ANSWERS).cloned().collect()
     }
+}
+
+/// eActivity's part file (payload::APPS): its name looks like one of CG100+'s, but CG100+ never mends it or takes it away.
+pub fn eact_part(name: &str) -> bool {
+    part_name(name).is_some_and(|n| n.eq_ignore_ascii_case("CGEACT.CGP"))
 }
 
 /// The loader goes on when there is none, or when the one there is an older one of ours. Any other is left alone.
@@ -818,8 +949,9 @@ pub fn plan(list: &List, t: &Ticks, on: &OnCalc, big: bool, tell: bool) -> Plan 
     let less: u64 = remove.iter().filter_map(|n| on.size(n)).map(|s| storage::extra("", s, None)).sum();
     let mark = if on.record.is_none() { storage::extra("", 1, None) } else { 0 };
     let files = want.iter().filter(|f| f.name != LOADER && f.name != ANSWERS).map(|f| f.name.clone()).collect();
+    let own = if t.files.is_some() { list.wanted(t, big).iter().enumerate().filter(|(i, _)| list.offered(*i, big)).map(|(i, w)| (list.parts[i].id.clone(), *w)).collect() } else { vec![] };
     let core = want.iter().find(|f| f.name == CORE).map(|f| f.sha256.clone()).unwrap_or_default();
-    Plan { more: grow - less as i64 + mark as i64, record: Record { version: list.version.clone(), writing: false, core, parts, subjects, tell: answers.is_some(), files }, want, remove, answers }
+    Plan { more: grow - less as i64 + mark as i64, record: Record { version: list.version.clone(), writing: false, core, parts, subjects, tell: answers.is_some(), files, own }, want, remove, answers }
 }
 
 // ------------------------------------------------------------------ the first screen
@@ -887,13 +1019,14 @@ pub fn home(usb: &Usb, drive: bool, look: Option<&Look>, err: Option<&str>, list
         return Home::NeedsOs(o.why.clone());
     }
     let Some((_, whole)) = &on.core else { return Home::Add };
-    if !whole || on.odd_part() {
+    if !whole || on.odd_part(list) {
         return Home::Mend { cut: false };
     }
     if let Some(v) = has.as_ref().filter(|_| later) {
         return Home::Current(v.clone());
     }
-    let same = has.as_deref().is_some_and(|v| !newer(&list.version, v));
+    // (another build under this version's number, a test one say, is not this version with a file missing)
+    let same = has.is_some() && list.parts.iter().flat_map(|p| &p.files).any(|f| f.name == CORE && on.core.as_ref().is_some_and(|c| c.0 == f.sha256));
     if !same {
         return match list.os.as_ref().filter(|o| o.small && !l.big) {
             Some(o) => Home::NeedsOs(o.why.clone()),
@@ -962,10 +1095,13 @@ pub fn put(root: &Path, free: u64, plan: &Plan, data: &[Vec<u8>], step: &mut dyn
     let mut done = 0;
     progress(0, total);
     step().map_err(io)?;
-    write_record(root, &Record { writing: true, ..plan.record.clone() }).map_err(io)?;
+    // The files that go are named too until they are gone: after a cut-off copy the next one still knows them as ours.
+    let files = plan.record.files.iter().chain(&plan.remove).cloned().collect();
+    write_record(root, &Record { writing: true, files, ..plan.record.clone() }).map_err(io)?;
     free = free.saturating_sub(mark);
     let puts: u64 = todo.iter().map(|(_, f, _)| new(f)).sum();
-    // Files that go: last, so a cut-off copy leaves the old CG100+ all its parts, or first when their room is needed.
+    // Files that go: last ("finish", once the new ones were read back), so a cut-off copy leaves the old CG100+ all its
+    // parts, or first when their room is needed.
     let last = puts <= free;
     for p in left {
         step().map_err(io)?;
@@ -1038,17 +1174,11 @@ pub fn put(root: &Path, free: u64, plan: &Plan, data: &[Vec<u8>], step: &mut dyn
             free = (free + was).saturating_sub(new(f));
         }
     }
-    if last {
-        for n in &plan.remove {
-            step().map_err(io)?;
-            fs::remove_file(root.join(n)).map_err(io)?;
-        }
-    }
     storage::sync_dir(root);
     Ok(())
 }
 
-/// Reads every file back (the caller has mounted the drive again) and marks the record done.
+/// Reads every file back (the caller has mounted the drive again), takes the old ones off and marks the record done.
 /// `progress` goes on with put's count: bytes read back so far, of all of them.
 pub fn finish(root: &Path, plan: &Plan, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
     let (all, mut read) = (plan.want.iter().map(|f| f.size).sum::<u64>(), 0);
@@ -1059,6 +1189,12 @@ pub fn finish(root: &Path, plan: &Plan, progress: &mut dyn FnMut(u64, u64)) -> R
         }
         read += f.size;
         progress(read, all);
+    }
+    for n in &plan.remove {
+        match fs::remove_file(root.join(n)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(format!("{n}: {e}")),
+            _ => {}
+        }
     }
     write_record(root, &plan.record).map_err(|e| e.to_string())?;
     storage::sync_dir(root);

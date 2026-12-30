@@ -202,6 +202,11 @@ pub(super) fn ask_motion() {
         let kde = kde.is_some_and(|t| t.lines().any(|l| l.strip_prefix("AnimationDurationFactor=").is_some_and(|v| v.trim().parse() == Ok(0f32))));
         STILL.store(gnome || kde, Ordering::Relaxed);
     });
+    #[cfg(target_os = "macos")]
+    std::thread::spawn(|| {
+        let o = std::process::Command::new("/usr/bin/defaults").args(["read", "com.apple.universalaccess", "reduceMotion"]).output();
+        STILL.store(o.is_ok_and(|o| o.stdout.starts_with(b"1")), Ordering::Relaxed);
+    });
 }
 
 // ------------------------------------------------------------------ buttons and small parts

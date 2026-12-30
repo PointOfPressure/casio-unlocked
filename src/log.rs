@@ -20,10 +20,17 @@ static SENT: Mutex<u64> = Mutex::new(0);
 const HOOK: Option<&str> = option_env!("CU_LOG_HOOK");
 static FILE: Mutex<Option<(PathBuf, std::fs::File)>> = Mutex::new(None);
 
-/// Beside the exe if that folder is writable (where users look), else the temp folder.
+/// Beside the exe, where users look. Inside a Mac's .app nobody looks, and a file there breaks its signature: then the
+/// person's Library/Logs.
+pub fn place(exe: &std::path::Path, home: Option<PathBuf>) -> Option<PathBuf> {
+    let d = exe.parent()?;
+    if d.ends_with("Contents/MacOS") { home.map(|h| h.join("Library/Logs").join(NAME)) } else { Some(d.join(NAME)) }
+}
+
+/// `place` if that folder is writable (where users look), else the temp folder.
 fn open() -> Option<(PathBuf, std::fs::File)> {
-    let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(NAME)));
-    for p in beside.into_iter().chain([std::env::temp_dir().join(NAME)]) {
+    let place = std::env::current_exe().ok().and_then(|e| place(&e, std::env::var_os("HOME").map(PathBuf::from)));
+    for p in place.into_iter().chain([std::env::temp_dir().join(NAME)]) {
         let big = std::fs::metadata(&p).is_ok_and(|m| m.len() > MAX);
         let f = std::fs::OpenOptions::new().create(true).append(!big).write(true).truncate(big).open(&p);
         if let Ok(f) = f {
@@ -118,11 +125,13 @@ pub fn show() {
             let _ = std::process::Command::new("xdg-open").arg(d).spawn();
         }
     }
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(p).spawn();
 }
 
 /// Opens a folder in the file manager.
 pub fn open_folder(p: &std::path::Path) {
-    let app = if cfg!(windows) { "explorer" } else { "xdg-open" };
+    let app = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "/usr/bin/open" } else { "xdg-open" };
     let _ = std::process::Command::new(app).arg(p).spawn();
 }
 

@@ -5,7 +5,7 @@ use super::*;
 
 /// A page in the person's browser.
 pub(super) fn web(url: &'static str, cx: &mut App) {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if as_root() {
         return as_person(url.into());
     }
@@ -31,7 +31,7 @@ pub(super) fn win_web(url: &str) {
 
 /// The folder the log is in, with the log marked where the system can.
 pub(super) fn log_file() {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if as_root() {
         if let Some(d) = log::path().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
             as_person(d.into());
@@ -42,14 +42,14 @@ pub(super) fn log_file() {
 }
 
 pub(super) fn folder(p: &std::path::Path) {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if as_root() {
         return as_person(p.into());
     }
     log::open_folder(p)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn as_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
@@ -84,6 +84,22 @@ fn as_person(what: std::ffi::OsString) {
             c.env("WAYLAND_DISPLAY", "wayland-0");
         }
     }
+    c.stdin(std::process::Stdio::null());
+    std::thread::spawn(move || match c.status() {
+        Ok(s) => log::line(&format!("opened as the person, not as root: {s}")),
+        Err(e) => log::line(&format!("not opened: {e}")),
+    });
+}
+
+/// The same on a Mac: the person is whoever's desktop this is (the console's owner).
+#[cfg(target_os = "macos")]
+fn as_person(what: std::ffi::OsString) {
+    use std::os::unix::fs::MetadataExt;
+    let Some(uid) = std::fs::metadata("/dev/console").ok().map(|m| m.uid()).filter(|u| *u != 0) else {
+        return log::line("not opened: this is root, and nobody is at the desktop");
+    };
+    let mut c = std::process::Command::new("/bin/launchctl");
+    c.arg("asuser").arg(uid.to_string()).args(["/usr/bin/sudo", "-u", &format!("#{uid}"), "/usr/bin/open"]).arg(what).current_dir("/");
     c.stdin(std::process::Stdio::null());
     std::thread::spawn(move || match c.status() {
         Ok(s) => log::line(&format!("opened as the person, not as root: {s}")),

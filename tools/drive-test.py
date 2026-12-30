@@ -220,7 +220,7 @@ def main():
                 check(f"pulled out before change {n}: the copy ends with an error, the next one puts it right", rc == 1 and why and mine and rc2 == 0, f"{rc} {mine} {rc2}\n{said}\n{said2}")
                 print("      " + why)
                 for f in os.listdir(d.at):
-                    if f.startswith("CG") or f == "mpm.bin":
+                    if f.startswith(("CG", ".CG")) or f == "mpm.bin":
                         os.remove(os.path.join(d.at, f))
                 d.detach()
         finally:

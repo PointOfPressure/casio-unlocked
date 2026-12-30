@@ -10,7 +10,7 @@ use crate::proto::{self, CheckOpts, Event, Fail, Stage, Transport, Write};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Job {
     pub action: Action,
-    /// Jailbreak with the 15 MB storage (the default; only model 876 on 02.20 can take it, any other calculator
+    /// Jailbreak with the 15 MB storage (the default; only models 876 and 875 on 02.20 can take it, any other calculator
     /// gets the normal jailbreak, see `prepare`).
     pub storage: bool,
     pub known: Known,
@@ -178,6 +178,9 @@ pub fn prepare(
     boot: &[u8],
     ev: &mut dyn FnMut(Event),
 ) -> proto::R<(Kit, Write)> {
+    if job.action == Action::Recover875 {
+        return Ok((crate::recover::kit(ver), crate::recover::prepare(tr, ver, boot, ev)?));
+    }
     let id = &boot[proto::ID_IN_BOOT..];
     let silent_875 = ver.is_none() && &id[..3] == b"875";
     let known = if silent_875 { None } else { Some(payload::pick(id, ver).map_err(Fail::Refused)?) };
@@ -195,6 +198,14 @@ pub fn prepare(
     // No version: the calc skipped device info (the flasher was running already) or has no OS any more.
     let on_220 = ver.map_or(found != Found::Unknown, |v| v.starts_with("02.20")) || matches!(found, Found::NoOs(_));
     let job = plain_unless_220(job, k, on_220, ev);
+    // A cut-off write on an 875 whose files are still there and aren't saved: the OS they fit, which brings both back. (What
+    // the calculator had can't be told any more: an 875 on 02.00 never was to get 15 MB, and pressing again has to work.)
+    let job = if job.storage && silent_875 && found == Found::NoOs(Data::Stock) && !job.known.saved {
+        ev(Event::Status("no OS on the 875, and its files are in the 4.7 MB storage: the normal jailbreak, which keeps them".into()));
+        Job { storage: false, ..job }
+    } else {
+        job
+    };
     let name = if job.storage {
         k.storage_image().ok_or_else(|| Fail::Refused("no 15 MB image for this model".into()))?
     } else {
@@ -202,17 +213,12 @@ pub fn prepare(
     };
     ev(layout::log_line(found, job.known, job.want()));
     let wipe = match found {
-        // 15 MB storage on an 875 comes from another build. Blanking an 875 has never been done from here, and an OS
-        // that can't read the storage would lose the files: hands off as long as the calculator works.
-        Found::Runs(l) if k.is_875() && l != Layout::Stock => {
+        // An 875 on 02.00 with bigger storage: this build has no image that reads it, so it comes from another one, and its
+        // files would be lost. Hands off as long as the calculator works.
+        Found::Runs(l) if k.is_875() && k.storage_image().is_none() && l != Layout::Stock => {
             return Err(Fail::Refused(
                 "This model 875 has bigger storage from another build, which this app's OS can't read: its files would be lost. Nothing was written. Use the app that made the storage bigger.".into(),
             ));
-        }
-        // No OS either: an OS that asks to initialize the storage is better than none. The files are left alone.
-        Found::NoOs(Data::Big) if k.is_875() => {
-            ev(Event::Status("no OS on the 875, and bigger storage from another build: writing only the OS, which will ask to initialize the storage".into()));
-            false
         }
         _ => layout::decide(found, job.known, job.want())?,
     };
@@ -232,8 +238,8 @@ pub fn prepare(
     Ok((k, Write { img, wipe }))
 }
 
-/// The 15 MB storage only exists for a model 876 on 02.20. Any other calculator gets the normal jailbreak, with
-/// no error (an 876 on another version is on 02.20 after it, and the next Jailbreak makes it 15 MB).
+/// The 15 MB storage only exists for 02.20. A calculator on another version gets the normal jailbreak, with no error (all but an
+/// 875 on 02.00 are on 02.20 after it, and the next Jailbreak makes it 15 MB).
 pub fn plain_unless_220(job: Job, k: Kit, on_220: bool, ev: &mut dyn FnMut(Event)) -> Job {
     if !job.storage || (k.storage_image().is_some() && on_220) {
         return job;

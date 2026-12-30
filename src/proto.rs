@@ -270,6 +270,7 @@ pub fn usb_retry(what: &str, wait: Duration, once: &mut dyn FnMut() -> R<()>) ->
 }
 
 /// How long to go on trying to open the calc once it's back on USB.
+#[cfg(any(target_os = "linux", windows))]
 pub const REOPEN_WITHIN: Duration = Duration::from_secs(15);
 
 /// Opens the calc after it came back. In the middle of a write its flash is erased by now, so one failed open

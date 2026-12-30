@@ -8,7 +8,7 @@ BUILD: a CG100+ build with parts (parts.json, CGOS.g3a, CG*.CGP). OUT: a picture
 The calculator is a folder with a made-up size, so FAT itself is not tested here; the OS write is only played. It presses the
 one red button of a screen, as a person would, ticks subjects and boards on "What do you study?", and at the end compares what is on
 the "calculator" with what should be. A download that fails and a copy that breaks off are among them, and calculators with 1.0.2,
-whose OS has to be written once more. ONLY=os: just those. (The 1.0.2 files come from this repository's history.)
+whose OS has to be written once more. ONLY=os: just those. ONLY=notes, with HANDS=1: the notes for eActivity. (The 1.0.2 files come from this repository's history.)
 
 HANDS=1, and always on Windows and macOS: no screen is looked at and no mouse moved. The window itself says what it shows and
 takes the presses (src/ui_hands.rs), so it runs anywhere and needs nothing but Python; OUT then gets the texts of the screens.
@@ -608,10 +608,45 @@ def main():
     else:
         loader = subprocess.run(["zstd", "-dqc", ROOT + "/payload/menu-876.bin.zst"], capture_output=True).stdout
     old = v102("CGOS.g3a")
+    def notes():
+        """Games and apps: a subject of the notes brings eActivity; a page changed on the calculator stays and is named."""
+        print("the notes for eActivity, twice")
+        storage(BIG, {**mine, "mpm.bin": loader, "CGOS.g3a": files["CGOS.g3a"]})
+        own = b"my own page"
+        for go in ("notes", "notes-again"):
+            attach()
+            a = Hands(go, cache)
+            a.until(lambda: "more" in a.lit("quiet"), "no button for 'Games and more'", 20)
+            a.do("press", "more")
+            a.until(lambda: "q-games" in a.lit("row"), "no 'Games and apps'", 20)
+            a.do("press", "q-games")
+            a.until(lambda: "notes" in a.lit("row"), "no notes on 'Games and apps'", 20)
+            # By keys: the rows are below the window's edge. The press on "Games and apps" left them on the second.
+            rows = a.lit("row")
+            a.keys(*["Tab"] * (rows.index("notes") - rows.index("badapple")), "Return")
+            for n in a.until(lambda: [n for n in a.lit("row") if n.startswith("notes-")], "no subjects", 20):
+                a.keys("Tab", *["Return"] * (n != "notes-CHEM"))
+            a.press("copy")
+            a.wait("copy done, ejected")
+            a.end()
+            detach()
+            there = sorted(os.listdir(drive + "/EACT"))
+            name = next(n for n in sorted(os.listdir(drive + "/EACT/CHEM")) if n.startswith("01"))
+            if go == "notes":
+                check(f"notes: Chemistry is there and nothing else ({' '.join(there)}), and eActivity", there == ["CHEM"] and bool(read("EACT.g3a")) and bool(read("CGNOTES.INF")))
+                with open(f"{drive}/EACT/CHEM/{name}", "wb") as f:
+                    f.write(own)
+            else:
+                check("notes: the changed page stayed, and the app says so", read("EACT/CHEM/" + name) == own and "notes: 0 files copied, 1 pages left as they are" in a.log())
+        check("notes: the person's files are untouched", kept())
+
     if os.environ.get("ONLY") == "os":
         return old_os()
+    if os.environ.get("ONLY") == "notes":
+        return notes()
     if HANDS:
         window(cache)
+        notes()
 
     print("first install, stock calculator, 4.7 MB")
     storage(STOCK, mine)

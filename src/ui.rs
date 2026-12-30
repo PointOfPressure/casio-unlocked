@@ -14,6 +14,7 @@ use crate::job::{Job, Msg, Why};
 use crate::layout::{Known, Layout};
 use crate::log;
 use crate::myfiles::{self, Format};
+use crate::notes;
 use crate::payload::{APPS, Action, Kit, Menu};
 use crate::proto::Event;
 use crate::storage::{self, Drive};
@@ -49,6 +50,11 @@ const RESTORE_NOTE: &str = "Your files stay. CG100+ and other add-ins won't run 
 const DISCORD: &str = "https://discord.gg/RHapgDBtj7";
 const ICON: &[u8] = include_bytes!("../assets/icon-128.png");
 
+/// What has to be typed before Erase and restore starts.
+const ERASE: &str = "ERASE";
+/// Erase and restore (a model 875 whose storage is broken) has only been tried from a Mac.
+const CAN_RECOVER: bool = cfg!(target_os = "macos");
+
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
 enum Step {
     /// The first screen: what is plugged in, and the one thing to do about it.
@@ -61,6 +67,8 @@ enum Step {
     Restore,
     Storage,
     Rescue,
+    /// Erase and restore: what it does, and ERASE to type before it starts.
+    Confirm,
     /// USB Flash mode: copy the calculator's files to this computer, because the write blanks its storage.
     Files,
     /// The files are saved (or don't need to be): waiting for OS Update mode.
@@ -89,6 +97,8 @@ enum CopyMsg {
     Took(f32),
     /// My files: this many of the person's own files went into \CUDB\.
     MyFiles(usize),
+    /// The notes: files written, and pages that stayed because they were changed on the calculator.
+    Notes(usize, Vec<String>),
     /// Save files: all of them are on this computer, checked.
     Saved(Saved),
     /// Files back: all of them are on the calculator again, checked. The apps can go on next.
@@ -211,6 +221,9 @@ struct Installer {
     mine_mode: bool,
     /// How many of them the last copy put on the calculator.
     files_copied: usize,
+    /// The subjects ticked under Notes for eActivity (src/notes.rs), and what the last copy did with them.
+    pages: Vec<bool>,
+    pages_done: Option<(usize, Vec<String>)>,
     /// v110files: tables back from the calculator (src/fromcalc.rs), read with the drive; the files copied to this
     /// computer this session, and where they went.
     fetch_rx: Option<Receiver<fromcalc::Fetched>>,
@@ -223,6 +236,8 @@ struct Installer {
     list_rx: Option<Receiver<Result<List, Net>>>,
     /// The ticks, once someone has touched them. None: worked out from the drive (cgplus::picks).
     ticks_on: Option<cgplus::Ticks>,
+    /// The CG100+ page shows every file with a tick of its own.
+    by_file: bool,
     /// The page was answered: CG100+ is told the subjects.
     tell: bool,
     /// CG100+ with an OS write before it.
@@ -258,6 +273,15 @@ struct Installer {
     more: bool,
     /// The Discord was asked for on this screen: its address is shown. True: and copied.
     asked: Option<bool>,
+    /// May this app write to a calculator in OS Update mode? On a Mac that takes root, checked at start.
+    allowed: bool,
+    /// The Mac's password prompt is open (or the app is reopening after it): its result comes here.
+    admin_rx: Option<Receiver<Result<(), String>>>,
+    /// Why it didn't reopen, in a few words.
+    admin_msg: Option<String>,
+    /// What has been typed on the Confirm step.
+    typed: String,
+    focus: FocusHandle,
 }
 
 impl Installer {
@@ -315,6 +339,8 @@ impl Installer {
             file_rx,
             mine_mode: false,
             files_copied: 0,
+            pages: vec![],
+            pages_done: None,
             fetch_rx: None,
             fetched: vec![],
             fetch_folder: None,
@@ -323,6 +349,7 @@ impl Installer {
             net: Net::Asking,
             list_rx: None,
             ticks_on: None,
+            by_file: false,
             tell: false,
             flow: false,
             flow_written: false,
@@ -344,11 +371,18 @@ impl Installer {
             list_h: 200.,
             more: false,
             asked: None,
+            allowed: device::can_write(),
+            admin_rx: None,
+            admin_msg: None,
+            typed: String::new(),
+            focus: cx.focus_handle(),
         };
+        log::line(&format!("permission to write in OS Update mode: {}", if me.allowed { "yes" } else { "no" }));
         if let Ok(d) = std::env::var("CU_DEMO") {
             let all: Vec<&str> = d.split(',').collect();
             let d = all[DEMO_AT.load(Ordering::Relaxed) % all.len()];
             log::line(&format!("demo: {d}"));
+            me.allowed |= !d.starts_with("noadmin");
             me.demo(d);
         } else {
             if let Ok(from) = std::env::var("CU_UPDATED_FROM") {
@@ -374,6 +408,43 @@ impl Installer {
             s.on_flash(Msg::Ev(Event::Image(Kit::M876.image().into())));
         };
         match d {
+            "noadmin" => self.usb = Usb::None,
+            "noadmin-found" => self.usb = Usb::Update,
+            "noadmin-restore" => (self.usb, self.step) = (Usb::Update, Step::Restore),
+            "recover-confirm" | "recover-typed" => {
+                self.usb = Usb::Update;
+                self.action = Action::Recover875;
+                self.step = Step::Confirm;
+                self.typed = if d == "recover-typed" { ERASE.into() } else { "ERA".into() };
+            }
+            "recover-wiping" | "recover-writing" | "recover-cutoff" | "recover-wipecut" | "recover-before" | "recover-oserror" => {
+                self.usb = Usb::Update;
+                self.action = Action::Recover875;
+                self.step = Step::Flash;
+                self.flashing = true;
+                if !matches!(d, "recover-before" | "recover-oserror") {
+                    self.on_flash(Msg::Ev(Event::Version("02.00.2202".into())));
+                    self.on_flash(Msg::Ev(Event::Model("875".into())));
+                    self.on_flash(Msg::Ev(Event::Image(Kit::M875.stock_image().unwrap().into())));
+                    self.on_flash(Msg::Ev(Event::WipeStarted));
+                    self.on_flash(Msg::Ev(Event::Progress(2100, 7872)));
+                }
+                if matches!(d, "recover-writing" | "recover-cutoff") {
+                    self.on_flash(Msg::Ev(Event::WriteStarted));
+                    self.on_flash(Msg::Ev(Event::Progress(6400, 7872)));
+                }
+                match d {
+                    "recover-cutoff" => self.on_flash(Msg::Failed(Why::CutOff, "81% OS packet 1409/2880: bulk IN: Pipe error".into())),
+                    "recover-wipecut" => self.on_flash(Msg::Failed(Why::WipeCut, "26% storage packet 2101/4992: DATA OUT: Input/Output Error".into())),
+                    "recover-before" => self.on_flash(Msg::Failed(Why::Before, "calc did not come back on USB within 120 s".into())),
+                    "recover-oserror" => self.on_flash(Msg::Failed(Why::OsError, "calc is in OS ERROR mode (check answered with NAK 04)".into())),
+                    _ => {}
+                }
+            }
+            "recover-done" => {
+                self.action = Action::Recover875;
+                self.on_flash(Msg::Done(Action::Recover875, Kit::M875));
+            }
             "restoring" => {
                 self.action = Action::Restore;
                 self.step = Step::Flash;
@@ -397,7 +468,7 @@ impl Installer {
                     _ => SelfUp::Updated("0.4.0".into()),
                 };
             }
-            "addapps" | "addapps-full" | "addapps-old" | "addapps-nomenu" => {
+            "addapps" | "addapps-full" | "addapps-old" | "addapps-nomenu" | "addapps-notes" | "addapps-notes-some" => {
                 self.usb = Usb::Storage;
                 self.add_apps();
                 self.drive = Some(Drive { dev: "/dev/sdx1".into(), disk: "/dev/sdx".into(), size: 4_500_000 });
@@ -407,10 +478,17 @@ impl Installer {
                     _ => Menu::Ok,
                 };
                 let have = vec![("Pips.g3a", crate::payload::size("Pips.g3a"), true)];
-                self.look = Some(Look { free: 4_312_000, menu, have, menu_is: None, total: 0, files: vec![], big: false, old_loader: false, fmt: Format::Folder, myfiles: vec![], plus: Default::default() });
+                self.look = Some(Look { free: 4_312_000, menu, have, menu_is: None, total: 0, files: vec![], big: false, old_loader: false, fmt: Format::Folder, myfiles: vec![], plus: Default::default(), notes: Default::default() });
                 if d == "addapps-full" {
                     self.apps = vec![true; APPS.len()];
                     self.look.as_mut().unwrap().free = 900_000;
+                }
+                if d.starts_with("addapps-notes") {
+                    self.look.as_mut().unwrap().free = 9_900_000;
+                    self.tick_pages(None);
+                    if d.ends_with("some") {
+                        self.pages = notes::pack().units.iter().map(|u| !u.id.starts_with("NOTES/GCSE") && u.id != "NOTES/FURTHER").collect();
+                    }
                 }
             }
             "reading" => {
@@ -454,10 +532,10 @@ impl Installer {
                 self.on_flash(Msg::Done(Action::Jailbreak, k));
                 if d != "apps-wait" {
                     self.drive = Some(Drive { dev: "/dev/sdx1".into(), disk: "/dev/sdx".into(), size: 4_500_000 });
-                    self.look = Some(Look { free: 4_480_000, menu: Menu::Missing, have: vec![], menu_is: None, total: 0, files: vec![], big: false, old_loader: false, fmt: Format::Folder, myfiles: vec![], plus: Default::default() });
+                    self.look = Some(Look { free: 4_480_000, menu: Menu::Missing, have: vec![], menu_is: None, total: 0, files: vec![], big: false, old_loader: false, fmt: Format::Folder, myfiles: vec![], plus: Default::default(), notes: Default::default() });
                 }
                 if d == "nospace" {
-                    self.on_copy(no_space(1_500_000, 900_000, false));
+                    self.on_copy(no_space(1_500_000, 900_000, false, false));
                 }
                 if d == "copying" {
                     self.copying = true;
@@ -465,8 +543,11 @@ impl Installer {
                 }
             }
             "done" => self.step = Step::Done,
-            "addapps-done" => {
+            "addapps-done" | "addapps-notes-done" => {
                 self.apps_only = true;
+                if d != "addapps-done" {
+                    self.pages_done = Some((1290, vec!["CHEM/04AMOUNT.G4E".into(), "NOTES/MATHS/03TRIG.G4E".into()]));
+                }
                 self.step = Step::Done;
             }
             d if d.starts_with("addfiles-find") => self.demo_find(d),
@@ -488,7 +569,7 @@ impl Installer {
         let fmt = if old { Format::Cudb } else { Format::Folder };
         let free = if d == "addfiles-full" { 1_200_000 } else { 9_870_000 };
         let myfiles = vec![("Circle theorems.png".to_string(), 41_877)];
-        self.look = Some(Look { free, menu: Menu::Ok, have: vec![], menu_is: None, total: 15_000_000, files: vec![], big: true, old_loader: false, fmt, myfiles, plus: Default::default() });
+        self.look = Some(Look { free, menu: Menu::Ok, have: vec![], menu_is: None, total: 15_000_000, files: vec![], big: true, old_loader: false, fmt, myfiles, plus: Default::default(), notes: Default::default() });
         // v110files: tables back from the calculator (a stand-in folder for the screenshots)
         if d == "addfiles-back" || d == "addfiles-done" {
             self.fetched = vec!["TABLE.csv".into(), "FILE1.csv".into()];
@@ -628,7 +709,7 @@ impl Installer {
             }
             "space" | "addspace" => {
                 (self.step, self.drive, self.mine_mode) = (if d == "space" { Step::Apps } else { Step::MyFiles }, drive(), d == "addspace");
-                self.on_copy(no_space(1_500_000, 900_000, self.mine_mode));
+                self.on_copy(no_space(1_500_000, 900_000, self.mine_mode, false));
             }
             "copy" => {
                 self.step = Step::Plus;
@@ -676,6 +757,7 @@ impl Installer {
             fmt: Format::Folder,
             myfiles: vec![],
             plus: Default::default(),
+            notes: Default::default(),
             menu_is: None,
             total,
             files: list.to_vec(),
@@ -775,6 +857,7 @@ impl Installer {
 
     fn tick(&mut self, cx: &mut Context<Self>) {
         self.ticks += 1;
+        self.poll_admin(cx);
         let mut got = false;
         while let Ok((p, fmt, r)) = self.file_rx.try_recv() {
             if let Some(f) = self.my_files.iter_mut().find(|f| f.path == p && f.fmt == fmt && matches!(f.state, FileState::Reading)) {
@@ -978,7 +1061,7 @@ impl Installer {
             }
             Msg::Ev(Event::Image(i)) => {
                 self.kit = Some(Kit::from_image(&i).unwrap_or(Kit::M876));
-                self.big_image = Some(i.as_str()) == Kit::M876.storage_image();
+                self.big_image = Kit::ALL.iter().any(|k| Some(i.as_str()) == k.storage_image());
             }
             Msg::Ev(Event::WipeStarted) => (self.writing, self.wiping) = (true, true),
             Msg::Ev(Event::WriteStarted) => (self.writing, self.wiping) = (true, false),
@@ -1002,7 +1085,7 @@ impl Installer {
                 // Restore has no Apps step: the files already on the drive stay as they are.
                 self.step = if self.saved.is_some() {
                     Step::PutBack
-                } else if a == Action::Restore {
+                } else if matches!(a, Action::Restore | Action::Recover875) {
                     Step::Done
                 } else {
                     self.after_write()
@@ -1015,6 +1098,7 @@ impl Installer {
                 self.drive = None;
                 self.look = None;
                 self.apps = apps::no_picks();
+                (self.pages, self.pages_done) = (vec![], None);
             }
             // Not an error: this calculator's files have to come off first.
             Msg::Failed(Why::NeedFiles, text) => {
@@ -1047,7 +1131,7 @@ impl Installer {
                     // The storage is either blank or was in this layout already.
                     self.seen = Some(self.written());
                 }
-                let mut e = flash_error(why.clone(), &text, self.go_label(), self.saved.as_ref());
+                let mut e = flash_error(why.clone(), &text, self.action, self.go_label(), self.saved.as_ref());
                 if self.rescuing && why == Why::NoAuth {
                     e.1 = "The rescue needs administrator rights.\n>Press Rescue and enter your password.".into();
                 }
@@ -1097,6 +1181,10 @@ impl Installer {
                 log::line(&format!("my files: {n} copied"));
                 self.files_copied = n;
             }
+            CopyMsg::Notes(n, kept) => {
+                log::line(&format!("notes: {n} files copied, {} pages left as they are", kept.len()));
+                self.pages_done = Some((n, kept));
+            }
             CopyMsg::Ejecting => {
                 log::line("copied, ejecting");
                 self.progress = 1.0;
@@ -1121,7 +1209,7 @@ impl Installer {
                 }
                 if self.step == Step::Plus {
                     self.plus_done = Some(self.list.version.clone());
-                    (self.ticks_on, self.tell) = (None, false);
+                    (self.ticks_on, self.tell, self.by_file) = (None, false, false);
                 }
                 (self.go, self.look) = (false, None);
                 self.step = Step::Done;
@@ -1225,7 +1313,7 @@ impl Installer {
         let (Some(drive), Some(saved)) = (self.drive.clone(), self.saved.clone()) else { return };
         log::line(&format!("pressed Put files back: {} files", saved.count()));
         // Restore ends here; a jailbreak goes on to the menu and apps on the same drive.
-        let eject = self.action == Action::Restore;
+        let eject = matches!(self.action, Action::Restore | Action::Recover875);
         let (tx, rx) = channel();
         std::thread::spawn(move || back_job(drive, saved, eject, tx));
         self.copy_rx = Some(rx);
@@ -1237,6 +1325,9 @@ impl Installer {
 
     /// The OS ERROR rescue: frees the calculator's USB so the next write can get in.
     fn start_rescue(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.allowed {
+            return;
+        }
         log::line("pressed Rescue");
         self.step = Step::Flash;
         self.error = None;
@@ -1271,6 +1362,11 @@ impl Installer {
     }
 
     fn write_os(&mut self, cx: &mut Context<Self>) {
+        // The buttons ask for permission first, so this isn't reached without it.
+        if !self.allowed {
+            log::line("no permission to write in OS Update mode: nothing started");
+            return;
+        }
         self.step = Step::Flash;
         self.error = None;
         self.fail = None;
@@ -1287,6 +1383,115 @@ impl Installer {
         let job = self.job();
         log::line(&format!("pressed {} ({})", self.go_label(), job.arg()));
         self.flash_rx = Some(device::start_flash(job));
+        cx.notify();
+    }
+
+    /// This page leads to an OS write (or a rescue), and macOS won't let the app send one yet: its button asks for that first.
+    /// Up front, because the app reopens then and forgets what it was doing.
+    fn asks_admin(&self) -> bool {
+        !self.allowed
+            && self.error.is_none()
+            && match self.step {
+                Step::Connect => matches!(self.home(), cgplus::Home::First | cgplus::Home::OsMode | cgplus::Home::NeedsOs(_)),
+                Step::Restore | Step::Storage | Step::Rescue | Step::Confirm => true,
+                _ => false,
+            }
+    }
+
+    fn admin_acts(&self, cx: &mut Context<Self>) -> Acts {
+        let b = button("admin", "Get permission");
+        Acts::main(if self.admin_rx.is_some() || self.self_updating() { dim(b) } else { b.on_click(cx.listener(Self::start_admin)) })
+    }
+
+    /// Under the words of a page whose button is Get permission.
+    fn admin_note(&self) -> Option<gpui::Div> {
+        self.asks_admin().then(|| {
+            small(match (&self.admin_msg, self.admin_rx.is_some()) {
+                (_, true) => "Type your Mac password in the macOS window. This app then reopens by itself.".to_string(),
+                (Some(m), _) => format!("The app didn't get permission: {m}. Press Get permission to try again."),
+                _ => "macOS needs your password before this app can write to the calculator. The app then reopens by itself. Nothing is written until you press the next button.".to_string(),
+            })
+            .text_color(white())
+        })
+    }
+
+    /// Reopens this app as root, through the Mac's own password prompt. This window closes once the new one runs.
+    fn start_admin(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.flashing || self.copying || self.admin_rx.is_some() || self.self_updating() || self.demo {
+            return;
+        }
+        log::line("pressed Get permission");
+        self.admin_msg = None;
+        self.admin_rx = Some(device::reopen_as_admin());
+        cx.notify();
+    }
+
+    fn poll_admin(&mut self, cx: &mut Context<Self>) {
+        let Some(rx) = &self.admin_rx else { return };
+        let r = match rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("the password prompt didn't open".into()),
+        };
+        self.admin_rx = None;
+        match r {
+            Ok(()) => {
+                log::line("reopened with permission; closing this window");
+                cx.quit();
+            }
+            Err(e) => {
+                log::line(&format!("not reopened: {e}"));
+                self.admin_msg = Some(e);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Erase and restore, from the first screen or after a try that wrote nothing: always through the
+    /// question, because another calculator may be plugged in by now.
+    fn ask_recover(&mut self, _: &ClickEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if self.flashing {
+            return;
+        }
+        log::line("pressed Erase and restore: asking first");
+        self.apps_only = false;
+        self.mine_mode = false;
+        self.flow = false;
+        self.plus_done = None;
+        // (an error screen comes here too: only the More page may be gone back to)
+        self.from_more |= self.step == Step::More;
+        self.action = Action::Recover875;
+        self.typed.clear();
+        self.error = None;
+        self.fail = None;
+        self.step = Step::Confirm;
+        w.focus(&self.focus);
+        cx.notify();
+    }
+
+    fn can_erase(&self) -> bool {
+        self.step == Step::Confirm && self.allowed && self.usb == Usb::Update && self.typed == ERASE
+    }
+
+    fn start_recover(&mut self, e: &ClickEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if self.can_erase() {
+            log::line("ERASE was typed");
+            self.start_flash(e, w, cx);
+        }
+    }
+
+    fn on_key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let k = &e.keystroke;
+        if self.step != Step::Confirm || k.modifiers.platform || k.modifiers.control || k.modifiers.alt {
+            return;
+        }
+        if k.key == "backspace" {
+            self.typed.pop();
+        } else if let Some(c) = k.key_char.as_deref().or(Some(k.key.as_str())).filter(|c| c.len() == 1 && c.as_bytes()[0].is_ascii_alphabetic())
+            && self.typed.len() < 12
+        {
+            self.typed += &c.to_ascii_uppercase();
+        }
         cx.notify();
     }
 
@@ -1308,6 +1513,7 @@ impl Installer {
         self.look_failed = 0;
         self.progress = 0.0;
         self.apps = apps::no_picks();
+        (self.pages, self.pages_done) = (vec![], None);
     }
 
     /// Dropped or chosen files: each is read and converted on a worker thread, one after another. A folder
@@ -1599,6 +1805,51 @@ impl Installer {
         }
     }
 
+    /// On the Done screen: where the notes are, and which pages the copy left alone.
+    fn pages_line(&self) -> String {
+        let Some((_, kept)) = &self.pages_done else { return String::new() };
+        let mut s = String::from("\nThe notes are in eActivity, in folders by subject.");
+        if !kept.is_empty() {
+            let names: Vec<&str> = kept.iter().take(4).map(|k| k.strip_suffix(".G4E").unwrap_or(k)).collect();
+            let more = if kept.len() > 4 { format!(" and {} more", kept.len() - 4) } else { String::new() };
+            let what = if kept.len() == 1 { "1 page on the calculator was changed, or isn't from this app. It stayed as it is.".into() } else { format!("{} pages on the calculator were changed, or aren't from this app. They stayed as they are.", kept.len()) };
+            s += &format!("\n{what}\n~{}{more}. To get the original, delete the page on the calculator and copy again.", names.join(", "));
+        }
+        s
+    }
+
+    /// The subjects Copy will write: none where apps can't be picked.
+    fn picked_pages(&self) -> Vec<bool> {
+        if self.mine_mode || self.blocked().is_some() { vec![] } else { self.pages.clone() }
+    }
+
+    fn pages_need(&self) -> u64 {
+        self.look.as_ref().map_or(0, |l| notes::need(&l.notes, &self.picked_pages()))
+    }
+
+    /// The notes are pages of eActivity: a tick on them brings it, and without it they go.
+    fn tick_pages(&mut self, unit: Option<usize>) {
+        let mut on = if self.pages.is_empty() { notes::none() } else { self.pages.clone() };
+        match unit {
+            Some(i) => on[i] = !on[i],
+            None => {
+                let all = !on.contains(&true);
+                on.fill(all);
+            }
+        }
+        if on.contains(&true) {
+            self.apps[apps::eactivity()] = true;
+        }
+        self.pages = on;
+    }
+
+    fn tick_app(&mut self, i: usize) {
+        self.apps[i] = !self.apps[i];
+        if i == apps::eactivity() && !self.apps[i] {
+            self.pages.clear();
+        }
+    }
+
     fn start_add_apps(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.add_apps();
         cx.notify();
@@ -1637,11 +1888,12 @@ impl Installer {
     fn can_copy(&self) -> bool {
         let plan = self.plan();
         let files = self.files_need();
+        let pages = self.picked_pages().contains(&true);
         self.drive.is_some()
             && !self.files_reading()
             && self.fetch_rx.is_none()
-            && (!plan.is_empty() || files > 0)
-            && self.look.as_ref().is_some_and(|l| l.need(&plan) + files <= l.free)
+            && (!plan.is_empty() || files > 0 || pages)
+            && self.look.as_ref().is_some_and(|l| l.need(&plan) + files + self.pages_need() <= l.free)
     }
 
     fn start_copy(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -1652,7 +1904,8 @@ impl Installer {
         }
         let plan = self.plan();
         let files: Vec<cudb::Item> = if eject_only { vec![] } else { self.files_ready().into_iter().cloned().collect() };
-        log::line(&format!("pressed {}: {drive:?} {plan:?}, {} of my files", if eject_only { "Eject" } else { "Copy" }, files.len()));
+        let pages = if eject_only { vec![] } else { self.picked_pages() };
+        log::line(&format!("pressed {}: {drive:?} {plan:?}, {} of my files, {} subjects of the notes", if eject_only { "Eject" } else { "Copy" }, files.len(), pages.iter().filter(|p| **p).count()));
         let (tx, rx) = channel();
         let mine = self.mine_mode;
         // The reading of the calculator's texts ends first: one job at a time on the drive.
@@ -1661,7 +1914,7 @@ impl Installer {
             if let Some(w) = words {
                 let _ = w.recv();
             }
-            copy_job(drive, plan, files, eject_only, mine, tx)
+            copy_job(drive, plan, files, pages, eject_only, mine, tx)
         });
         self.copy_rx = Some(rx);
         self.copying = true;
@@ -1679,7 +1932,7 @@ impl Installer {
         self.error.is_none()
             && !(self.flashing || self.copying || self.getting.is_some())
             && match self.step {
-                Step::More | Step::Restore | Step::Storage | Step::Rescue | Step::MyFiles => true,
+                Step::More | Step::Restore | Step::Storage | Step::Rescue | Step::Confirm | Step::MyFiles => true,
                 Step::Plus => !self.go && !self.flow_written,
                 Step::Apps => self.apps_only,
                 // Once the calculator's been cleared there's no way back, only on.
@@ -1690,10 +1943,17 @@ impl Installer {
 
     fn go_back(&mut self, cx: &mut Context<Self>) {
         log::line("pressed Start over / Back");
+        // From the list of files back to the subjects: what is ticked stays.
+        if self.step == Step::Plus && self.by_file && self.error.is_none() {
+            self.by_file = false;
+            cx.notify();
+            return;
+        }
         let more = self.from_more && self.error.is_none();
         self.error = None;
         self.cut_off = false;
         self.eject_only = false;
+        self.typed.clear();
         if self.broken.is_some() && self.saved.is_some() {
             // The files are only on this computer now: this run goes on until they're back.
             self.fail = None;
@@ -1702,13 +1962,13 @@ impl Installer {
             return;
         }
         // Nothing was written: the backup folder stays on the computer, but this run forgets it.
-        if matches!(self.step, Step::Flash | Step::Files | Step::Ready) {
+        if matches!(self.step, Step::Confirm | Step::Flash | Step::Files | Step::Ready) {
             self.saved = None;
             self.seen = None;
             self.asked_files = false;
         }
         self.fail = None;
-        let page = matches!(self.step, Step::Restore | Step::Storage | Step::Rescue | Step::Apps | Step::MyFiles);
+        let page = matches!(self.step, Step::Restore | Step::Storage | Step::Rescue | Step::Confirm | Step::Apps | Step::MyFiles);
         self.to_start();
         if more && page {
             self.step = Step::More;
@@ -1844,10 +2104,33 @@ fn plain(body: &str) -> String {
 
 
 /// `go`: the button that starts the write again.
-fn flash_error(why: Why, text: &str, go: &str, saved: Option<&Saved>) -> (String, String) {
+fn flash_error(why: Why, text: &str, action: Action, go: &str, saved: Option<&Saved>) -> (String, String) {
     let safe = files_safe(saved);
     let at = || text.split_once("% ").unwrap_or((text.trim_end_matches('%'), ""));
     let (h, b) = match why {
+        // Erase and restore has its own words: no files to keep, and OS ERROR isn't promised a way back.
+        Why::OsError if action == Action::Recover875 => (
+            "OS ERROR screen.".to_string(),
+            "Nothing was written now. Erase and restore only works from OS Update mode, and this calculator is on its OS ERROR screen.\n>Ask on Discord before you try anything else: there's no proven way back from this screen for a model 875.".to_string(),
+        ),
+        Why::WipeCut if action == Action::Recover875 => {
+            let (pct, why) = at();
+            (
+                format!("Stopped at {pct}%, before the OS."),
+                format!("The OS on the calculator wasn't touched; its storage is partly erased.\n>Leave the cable in and press {go} again. If the calculator has restarted, choose OS Update on it first.\n~({why})"),
+            )
+        }
+        Why::CutOff if action == Action::Recover875 => {
+            let (pct, why) = at();
+            (
+                format!("Write stopped at {pct}%."),
+                format!("The calculator has no complete OS now.\n!Don't unplug, restart or switch it off: Casio's update program may still be running in its memory, and that's what makes another try possible.\n>Press {go} again now. If it stops again, leave everything plugged in and ask on Discord.\n~({why})"),
+            )
+        }
+        Why::Before if action == Action::Recover875 => (
+            "Stopped. Nothing was written.".into(),
+            format!(">Unplug the cable, plug it back in, choose OS Update, and press {go}.\nDoes the calculator show System ERROR? Press RESTART on its back first.\n~If it stops here every time, quit other CASIO programs and turn off fxASPIDriver2 in the Mac's System Settings.\n~({text})"),
+        ),
         Why::WrongMode => (
             "That's not OS Update mode.".to_string(),
             "The calculator is plugged in, but in another mode.\n>Unplug the cable, plug it back in, and choose OS Update on the calculator.".to_string(),
@@ -1869,7 +2152,7 @@ fn flash_error(why: Why, text: &str, go: &str, saved: Option<&Saved>) -> (String
             let (pct, why) = at();
             (
                 format!("Stopped at {pct}%."),
-                format!("The calculator still has its old OS, but its storage is empty.{safe}\n>Unplug the cable. If the calculator says \"one moment please\", let it finish. Plug it back in, choose OS Update, and press {go} again.\nFile System ERROR on it? Choose Initialize All.\n~It stopped while the storage was being blanked, before the OS was touched.\n~({why})"),
+                format!("The calculator still has its old OS, but its storage is empty.{safe}\n>Unplug the cable. If the calculator says \"one moment please\", let it finish. Plug it back in, choose OS Update, and press {go} again.\nFile System ERROR on it? Don't choose Initialize All: OS Update still works from there.\n~It stopped while the storage was being blanked, before the OS was touched.\n~({why})"),
             )
         }
         Why::CutOff => {
@@ -2051,21 +2334,21 @@ fn kb(n: u64) -> String {
 }
 
 /// The copy's own space check refused (the drive filled up after it was read, say).
-fn no_space(need: u64, free: u64, mine: bool) -> CopyMsg {
+fn no_space(need: u64, free: u64, mine: bool, pages: bool) -> CopyMsg {
     CopyMsg::Failed(
         "Not enough space.".into(),
         format!(
             "This needs {} and the calculator has {} free. Nothing was copied.\n>Press OK, then {} or delete files from its storage.",
             mb(need),
             mb(free),
-            if mine { "remove a file from the list" } else { "untick an app" }
+            if mine { "remove a file from the list" } else if pages { "untick an app or a subject of the notes" } else { "untick an app" }
         ),
         false,
     )
 }
 
 /// Mount, check space, copy, eject, power off. Runs on its own thread.
-fn copy_job(drive: Drive, plan: Vec<(&'static str, &'static str)>, files: Vec<cudb::Item>, eject_only: bool, mine: bool, tx: std::sync::mpsc::Sender<CopyMsg>) {
+fn copy_job(drive: Drive, plan: Vec<(&'static str, &'static str)>, files: Vec<cudb::Item>, pages: Vec<bool>, eject_only: bool, mine: bool, tx: std::sync::mpsc::Sender<CopyMsg>) {
     let _hold = calclog::job(&calclog::STATE);
     let fail = |h: &str, b: String, eject_only: bool| {
         let _ = tx.send(CopyMsg::Failed(h.into(), b, eject_only));
@@ -2078,14 +2361,17 @@ fn copy_job(drive: Drive, plan: Vec<(&'static str, &'static str)>, files: Vec<cu
         let mut progress = |n, t| {
             let _ = tx.send(CopyMsg::Progress(n, t));
         };
-        match apps::install_all(&root, storage::free(&root), &plan, &files, &mut progress) {
-            Ok(n) => {
-                if n > 0 || !files.is_empty() {
-                    let _ = tx.send(CopyMsg::MyFiles(n));
+        match apps::install_with(&root, storage::free(&root), &plan, &files, &pages, &mut progress) {
+            Ok(did) => {
+                if did.mine > 0 || !files.is_empty() {
+                    let _ = tx.send(CopyMsg::MyFiles(did.mine));
+                }
+                if pages.contains(&true) {
+                    let _ = tx.send(CopyMsg::Notes(did.notes, did.kept));
                 }
             }
             Err(apps::Fail::NoSpace { need, free }) => {
-                let _ = tx.send(no_space(need, free, mine));
+                let _ = tx.send(no_space(need, free, mine, pages.contains(&true)));
                 return;
             }
             Err(apps::Fail::Damaged(e)) => return fail("This download is damaged.", format!("One of the files inside it isn't right.\n>Download the installer again.\n~({e})"), false),
@@ -2127,6 +2413,11 @@ impl Installer {
             Step::More => ("Games and more.".into(), "What else this app does with your calculator.".into(), None),
             Step::Plus => self.plus_words(),
             Step::Restore | Step::Storage | Step::Rescue => self.page_words(),
+            Step::Confirm => (
+                "This erases the whole calculator.".into(),
+                "For a model 875 on 02.00 or 02.20 that starts but says File System ERROR.\nEvery file on it is deleted, and Casio's own OS of the same version is written. That can't be undone.".into(),
+                None,
+            ),
             Step::Files => self.files_screen(),
             Step::Ready => self.ready_screen(),
             Step::PutBack => self.back_screen(),
@@ -2142,6 +2433,8 @@ impl Installer {
                 }
                 let os = self.kit.map_or("02.20", |k| k.os_label());
                 let (h, b) = match self.action {
+                    Action::Recover875 if self.wiping => ("Clearing the storage.", "It takes about 8 minutes in all.\n!Don't touch the calculator, the cable or this computer until it's done.".to_string()),
+                    Action::Recover875 => ("Restoring stock OS.", format!("Your calculator gets Casio's own OS {os} back.\n!This is the part that must not be cut off: don't touch the calculator, the cable or this computer.")),
                     _ if self.wiping => ("Clearing the storage.", "The storage is made another size, and that empties it. The OS comes right after.".to_string()),
                     Action::Jailbreak if self.big_image => ("Writing the OS.", format!("Your calculator gets OS {os} with the add-in menu and 15 MB of storage.")),
                     Action::Jailbreak => ("Writing the OS.", format!("Your calculator gets OS {os} with the add-in menu.")),
@@ -2197,6 +2490,11 @@ impl Installer {
                 none,
             ),
             Step::Done if self.plus_done.is_some() => self.plus_done_words(),
+            Step::Done if self.action == Action::Recover875 => (
+                "Casio's OS is back.".into(),
+                "The calculator checked both parts: the storage is empty and Casio's own OS is written.\nUnplug the cable. If the screen stays blank, press RESTART on the back. If it asks to initialise, choose Initialize All.\n~Add-ins won't run until you get CG100+ again.".into(),
+                none,
+            ),
             Step::Done if self.action == Action::Restore => (
                 "Stock OS restored.".into(),
                 format!(
@@ -2208,15 +2506,16 @@ impl Installer {
             ),
             Step::Done if self.apps_only => (
                 "Done.".into(),
-                format!("Unplug the cable.\nOn the calculator press HOME, then TOOLS, and pick an app.{}{MINE_LINE}", self.files_line()),
+                format!("Unplug the cable.\nOn the calculator press HOME, then TOOLS, and pick an app.{}{}{MINE_LINE}", self.files_line(), self.pages_line()),
                 none,
             ),
             Step::Done => (
                 "Done.".into(),
                 format!(
-                    "Unplug the cable.\nOn the calculator press HOME, then TOOLS, to open the add-in menu.{}{}{}\n~SETTINGS, System, Version still reads {}: this doesn't change it.{MINE_LINE}",
+                    "Unplug the cable.\nOn the calculator press HOME, then TOOLS, to open the add-in menu.{}{}{}{}\n~SETTINGS, System, Version still reads {}: this doesn't change it.{MINE_LINE}",
                     self.storage_line(),
                     self.files_line(),
+                    self.pages_line(),
                     self.kept_line(),
                     self.kit.map_or("02.20", |k| k.os_label())
                 ),
@@ -2375,9 +2674,9 @@ impl Installer {
     /// On the Done screen: what the storage is now, when it's worth saying.
     fn storage_line(&self) -> String {
         match (self.kit, self.big_image) {
-            (Some(Kit::M876), true) => " The storage is 15 MB now.".into(),
+            (Some(_), true) => " The storage is 15 MB now.".into(),
             // Not on 02.20 before this write, so it got the normal jailbreak. It is on 02.20 now.
-            (Some(Kit::M876), false) if self.storage_on => "\nThe storage stayed 4.7 MB this time, because the calculator wasn't on OS 02.20 yet. Now it is: Storage size on the first screen makes it 15 MB.".into(),
+            (Some(Kit::M876 | Kit::M875Os220), false) if self.storage_on => "\nThe storage stayed 4.7 MB this time, because the calculator wasn't on OS 02.20 yet. Now it is: Storage size on the first screen makes it 15 MB.".into(),
             _ => String::new(),
         }
     }
@@ -2404,7 +2703,7 @@ impl Installer {
                 .py(px(8.))
                 .when(blocked.is_none(), |d| {
                     d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.apps[i] = !this.apps[i];
+                        this.tick_app(i);
                         cx.notify();
                     }))
                 })
@@ -2440,7 +2739,70 @@ impl Installer {
                         ),
                 )
         }).collect();
-        self.panel_box().child(self.list("apps-list").gap(px(4.)).children(rows))
+        let pages = self.pages_rows(cx);
+        self.panel_box().child(self.list("apps-list").gap(px(4.)).children(rows).children(pages))
+    }
+
+    /// Notes for eActivity, under it in the list: one tick for all, and once it is on one for each subject.
+    fn pages_rows(&mut self, cx: &mut Context<Self>) -> Vec<Btn> {
+        let units = &notes::pack().units;
+        let blocked = self.blocked().is_some();
+        let on = if blocked || self.pages.is_empty() { notes::none() } else { self.pages.clone() };
+        let there: Vec<bool> = (0..units.len()).map(|i| self.look.as_ref().is_some_and(|l| notes::installed(&l.notes, i))).collect();
+        let any = on.contains(&true);
+        let size = |t: String| div().flex_none().text_size(px(13.)).text_color(rgb(GREY)).child(t);
+        let sum = |f: &dyn Fn(usize) -> bool| units.iter().enumerate().filter(|(i, _)| f(*i)).map(|(_, u)| u.room).sum::<u64>();
+        let all = if there.iter().all(|t| *t) { "On calculator".to_string() } else { kb(sum(&|i| !any || on[i])) };
+        let (tick, icon) = (self.tick_box(any, false).mt(px(6.)), self.app_icon(apps::eactivity()));
+        let count: usize = units.iter().map(|u| u.pages).sum();
+        let head = self
+            .list_row(APPS.len(), SharedString::from("notes"), cx)
+            .py(px(8.))
+            .when(!blocked, |d| {
+                d.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.tick_pages(None);
+                    cx.notify();
+                }))
+            })
+            .when(blocked, |d| d.opacity(0.35).cursor_default())
+            .child(tick)
+            .children(icon)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(8.))
+                            .line_height(px(21.))
+                            .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Notes for eActivity"))
+                            .child(div().text_size(px(13.)).text_color(rgb(GREY)).child("Beta"))
+                            .child(div().flex_1())
+                            .child(size(all)),
+                    )
+                    .child(small(format!("CG100+'s notes as {count} pages you can change (.g4e). Brings eActivity. Pages you changed stay.")))
+                    .child(div().text_size(px(12.)).line_height(px(17.)).text_color(rgb(GREY)).child("Each page takes at least 4 KB, so this needs a lot of room. The copy takes a while.")),
+            );
+        let mut out = vec![head];
+        for (i, u) in units.iter().enumerate().filter(|_| any) {
+            let tick = self.tick_box(on[i], false);
+            out.push(
+                self.list_row(APPS.len() + 1 + i, SharedString::from(format!("notes-{}", u.id)), cx)
+                    .py(px(4.))
+                    .ml(px(34.))
+                    .items_center()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.tick_pages(Some(i));
+                        cx.notify();
+                    }))
+                    .child(tick)
+                    .child(div().flex_1().min_w_0().text_size(px(14.)).child(u.title.clone()))
+                    .child(size(if there[i] { "On calculator".into() } else { format!("{} pages, {}", u.pages, kb(u.room)) })),
+            );
+        }
+        out
     }
 
 }
@@ -2450,25 +2812,29 @@ impl Installer {
     fn space_line(&self) -> (String, bool) {
         let plan = self.plan();
         let files = self.files_need();
+        let pages = self.picked_pages();
+        let some = pages.contains(&true);
         match (self.blocked(), &self.look) {
             (Some(why), _) => (why.to_string(), false),
             (None, _) if self.drive.is_none() && self.mine_mode => (String::new(), false),
-            (None, _) if self.drive.is_none() => (format!("Picked: {}.", mb(plan.iter().map(|p| crate::payload::size(p.0)).sum::<u64>() + files)), false),
+            (None, _) if self.drive.is_none() => (format!("Picked: {}.", mb(plan.iter().map(|p| crate::payload::size(p.0)).sum::<u64>() + files + notes::need(&Default::default(), &pages))), false),
             (None, None) => match &self.look_err {
                 Some(e) => (format!("Couldn't read the calculator's storage: {e}"), true),
                 None => ("Reading the calculator's storage.".into(), false),
             },
             (None, Some(l)) if self.mine_mode && files == 0 && !self.files_ready().is_empty() => (format!("Already on the calculator. {} free.", mb(l.free)), false),
             (None, Some(l)) if self.mine_mode && files == 0 => (format!("{} free on the calculator.", mb(l.free)), false),
-            (None, Some(_)) if plan.is_empty() && files == 0 => ("Nothing picked.".into(), false),
+            (None, Some(_)) if plan.is_empty() && files == 0 && !some => ("Nothing picked.".into(), false),
             (None, Some(l)) => {
-                let need = l.need(&plan) + files;
+                let need = l.need(&plan) + files + self.pages_need();
                 if need == 0 {
                     (format!("Already on the calculator. {} free.", mb(l.free)), false)
                 } else if need <= l.free {
                     (format!("Needs {} of the {} free on the calculator.", kb(need), mb(l.free)), false)
                 } else if self.mine_mode {
                     (format!("Needs {}, and the calculator has {} free. Remove a file from the list.", kb(need), mb(l.free)), true)
+                } else if some {
+                    (format!("Needs {}, and the calculator has {} free. Untick some subjects of the notes, or an app.", mb(need), mb(l.free)), true)
                 } else if files > 0 {
                     (format!("Needs {}, and the calculator has {} free. Untick an app or remove a file.", mb(need), mb(l.free)), true)
                 } else {
@@ -2675,6 +3041,9 @@ impl Installer {
         if self.step == Step::Plus && !self.flow_written {
             return &[];
         }
+        if self.action == Action::Recover875 {
+            return &[(Step::Confirm, "Confirm"), (Step::Flash, "Restore"), (Step::Done, "Done")];
+        }
         if self.flow && around {
             &[(Step::Files, "Save files"), (Step::Flash, "Write the OS"), (Step::PutBack, "Files back"), (Step::Plus, "CG100+"), (Step::Done, "Done")]
         } else if self.flow {
@@ -2707,8 +3076,42 @@ impl Installer {
             Step::MyFiles => Some(self.files_panel(cx)),
             Step::Plus if !self.go => Some(self.ticks_view(cx)),
             Step::Storage => Some(self.sizes_view(cx)),
+            Step::Confirm => Some(self.confirm_panel()),
             _ => None,
         }
+    }
+
+    /// Erase and restore: what to know first, and the word to type.
+    fn confirm_panel(&self) -> gpui::Div {
+        let line = |s: &'static str| div().flex().gap(px(8.)).child(div().flex_none().child("•")).child(div().flex_1().min_w_0().child(s));
+        self.panel_box()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .text_size(px(16.))
+            .line_height(px(23.))
+            .child(line("Put fresh batteries in the calculator, and plug the computer into its charger."))
+            .child(line("It takes about 8 minutes. Don't unplug or restart the calculator before it's done: cut off while the OS is being written, it may not start again."))
+            .child(line("Quit other CASIO programs, and turn off fxASPIDriver2 in the Mac's System Settings if it's there."))
+            .child(line("If the calculator shows OS ERROR instead, stop: this can't restore it."))
+            .child(div().pt(px(8.)).font_weight(FontWeight::SEMIBOLD).child(if self.usb == Usb::Update {
+                "To go on, type ERASE:"
+            } else {
+                "Choose OS Update on the calculator. Then type ERASE:"
+            }))
+            .child(
+                div()
+                    .w(px(200.))
+                    .h(px(40.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(if self.typed == ERASE { rgb(RED) } else { rgb(GREY) })
+                    .text_size(px(16.))
+                    .child(format!("{}|", self.typed)),
+            )
     }
 
     /// Small lines under the words.
@@ -2723,6 +3126,7 @@ impl Installer {
             Step::Plus if !self.go => self.ticks_notes(),
             Step::Plus => self.note_875().into_iter().collect(),
             Step::MyFiles => self.files_notes(),
+            Step::Restore | Step::Storage | Step::Rescue | Step::Confirm => self.admin_note().into_iter().collect(),
             Step::Apps if self.apps_only || self.drive.is_some() => {
                 let (line, warn) = self.space_line();
                 let nomenu = self.apps_only && self.look.as_ref().is_some_and(|l| l.menu == Menu::Missing);
@@ -2753,6 +3157,17 @@ impl Installer {
                 _ if self.fetch_failed => self.fetch_acts(cx),
                 Step::Plus if self.eject_only => Acts::main(button("eject", "Eject").on_click(cx.listener(Self::eject_plus))),
                 Step::Plus => Acts::main(button("ok", "OK").on_click(cx.listener(Self::home_again))),
+                // Cut off: go on at once, while the flasher may still be running. Nothing written: ask again.
+                Step::Flash if self.action == Action::Recover875 && !self.cut_off && !self.rescuing => {
+                    let a = if !retry {
+                        Acts::default()
+                    } else if self.usb == Usb::Update {
+                        Acts::main(button("again", Action::Recover875.label()).on_click(cx.listener(Self::ask_recover)))
+                    } else {
+                        Acts::wait(UPDATE)
+                    };
+                    a.with(over(cx))
+                }
                 Step::Flash if rescue && !self.cut_off => {
                     let a = if self.usb == Usb::Update { Acts::main(button("rescue", "Rescue").on_click(cx.listener(Self::start_rescue))) } else { Acts::wait("Waiting for the calculator") };
                     a.with(over(cx))
@@ -2767,6 +3182,12 @@ impl Installer {
             };
         }
         match self.step {
+            Step::Confirm if self.asks_admin() => self.admin_acts(cx).with(back(cx)),
+            Step::Confirm if self.usb != Usb::Update => Acts::wait(UPDATE).with(back(cx)),
+            Step::Confirm => {
+                let b = button("erase", Action::Recover875.label());
+                Acts::main(if self.can_erase() { b.on_click(cx.listener(Self::start_recover)) } else { dim(b) }).with(back(cx))
+            }
             Step::Connect => self.home_acts(cx),
             Step::More => Acts::default().with(back(cx)),
             Step::Plus => self.plus_acts(cx),
@@ -2781,7 +3202,7 @@ impl Installer {
                     Acts::main(dim(copy))
                 };
                 a.maybe(self.apps_only || self.step == Step::MyFiles, || back(cx))
-                    .maybe(self.step == Step::Apps && self.apps_only && self.usb == Usb::Update, || button_outline("menu-only", "Add-in menu only").on_click(cx.listener(Self::start_jailbreak)))
+                    .maybe(self.step == Step::Apps && self.apps_only && self.usb == Usb::Update && self.allowed, || button_outline("menu-only", "Add-in menu only").on_click(cx.listener(Self::start_jailbreak)))
             }
             Step::Files | Step::Ready => {
                 let a = if self.step == Step::Ready {
@@ -2803,7 +3224,7 @@ impl Installer {
             // Every Done but Restore's offers Add files (My files' own: Add more).
             Step::Done => {
                 let quit = Acts::main(button("quit", "Quit").on_click(cx.listener(Self::quit)));
-                if self.action == Action::Restore && !self.mine_mode && !self.apps_only {
+                if matches!(self.action, Action::Restore | Action::Recover875) && !self.mine_mode && !self.apps_only {
                     return quit;
                 }
                 quit.with(button_outline("addfiles", if self.mine_mode { "Add more" } else { "Add files" }).on_click(cx.listener(Self::start_myfiles)))
@@ -2846,7 +3267,7 @@ impl Installer {
             Step::Ready | Step::Restore if self.usb == Usb::Update => here,
             Step::Ready | Step::Restore => update,
             Step::Rescue => Shot::Hold,
-            Step::Done if self.action == Action::Restore && !self.mine_mode && !self.apps_only => Shot::Front("stock", Cable::Out),
+            Step::Done if matches!(self.action, Action::Restore | Action::Recover875) && !self.mine_mode && !self.apps_only => Shot::Front("stock", Cable::Out),
             Step::Done => Shot::Front("list", Cable::Out),
             _ if self.drive.is_some() && self.look_err.is_none() => here,
             _ => flash,
@@ -2859,6 +3280,7 @@ impl Installer {
             _ if self.error.is_some() || self.drive.is_some() => None,
             Step::Apps | Step::MyFiles => Some("flash"),
             Step::Storage if self.usb != Usb::Update => Some("update"),
+            Step::Confirm if self.usb != Usb::Update => Some("update"),
             _ => None,
         }
     }
@@ -2881,6 +3303,8 @@ impl Render for Installer {
         let takes_drop = self.step == Step::MyFiles && self.error.is_none() && !self.copying && self.blocked().is_none();
         div()
             .size_full()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
             .when(takes_drop, |d| {
                 d.on_drop(cx.listener(|this, p: &ExternalPaths, _, cx| {
                     this.add_files(p.paths());

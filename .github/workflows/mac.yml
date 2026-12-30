@@ -1,0 +1,54 @@
+name: mac
+# The Mac app as docs/BUILD-MAC.md makes it, with the made-up payload: it can't open a real calculator. Apart from ci, because
+# GitHub is short of Macs at times: a job that gets none in 15 minutes ends as cancelled, and says nothing about the code.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: [.github/workflows/mac.yml, Cargo.toml, Cargo.lock, build.rs, "src/**", "vendor/**", "tools/*.sh", tools/stub-payload.py]
+permissions:
+  contents: read
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26-intel, macos-26]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Stub payload (CASIO's files are not public)
+        run: python3 tools/stub-payload.py
+      - name: Build
+        run: cargo build --release
+      - name: Self-test
+        run: |
+          target/release/casio-unlocked selftest > selftest.txt || true
+          grep -c ' ok ' selftest.txt; grep ' FAIL ' selftest.txt || true
+          tail -1 selftest.txt | tee /dev/stderr | grep -q 'SELFTEST PASSED'
+      - name: The app and its zip
+        run: tools/make-app.sh target/release/casio-unlocked
+      - name: The app out of the zip starts, and stays open
+        run: tools/try-app.sh dist/casio-unlocked-macos-*.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: made-up-${{ runner.arch }}
+          path: target/release/casio-unlocked
+          retention-days: 1
+
+  mac-both:
+    needs: mac
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: bin
+      - name: One app for Intel and Apple silicon
+        run: |
+          lipo -create -output casio-unlocked bin/made-up-X64/casio-unlocked bin/made-up-ARM64/casio-unlocked
+          chmod +x casio-unlocked
+          tools/make-app.sh casio-unlocked
+      - name: It starts, and stays open
+        run: tools/try-app.sh dist/casio-unlocked-macos-*.zip

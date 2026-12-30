@@ -12,7 +12,7 @@ DEST=${1:?usage: tools/export-public.sh DEST [--list]}
 [ -z "$(git status --porcelain -- src Cargo.toml Cargo.lock build.rs assets packaging vendor tools functions)" ] \
     || { echo "uncommitted source changes: commit first (the export is HEAD)" >&2; exit 1; }
 ALLOW=(src Cargo.toml Cargo.lock build.rs assets packaging vendor functions
-       tools/make-dist.sh tools/test-x11-close.sh tools/pack-payload.sh tools/mkpatch.py tools/make-storage-patch.py tools/release.sh tools/site-page.py tools/release-cgplus.sh tools/cgplus-list.py tools/export-public.sh tools/stub-payload.py tools/drive-test.py tools/fake-calc.py)
+       tools/make-dist.sh tools/test-x11-close.sh tools/pack-payload.sh tools/mkpatch.py tools/make-storage-patch.py docs/REVERSE-ENGINEERING.md docs/ERASE-AND-RESTORE-875.md tools/release.sh tools/site-page.py tools/release-cgplus.sh tools/cgplus-list.py tools/export-public.sh tools/stub-payload.py tools/drive-test.py tools/fake-calc.py)
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 git archive HEAD -- "${ALLOW[@]}" | tar -x -C "$T"
